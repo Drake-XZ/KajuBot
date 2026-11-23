@@ -898,8 +898,17 @@ class StyleMind:
         asyncio.create_task(go())
 
     def _hush(self, event: Turn, resp: Answer) -> None:
-        """这一句不发。"""
+        """这一句不发。事件停了后面的插件看不到：先叫一声登记了 _on_hush 的（插话插件退冷却）。"""
         resp.completion_text = ""
+        try:
+            hooks = list(event.get_extra("_on_hush") or [])
+        except Exception:  # noqa: BLE001
+            hooks = []
+        for hook in hooks:
+            try:
+                hook()
+            except Exception as e:  # noqa: BLE001
+                self.log.warning(f"kaju_style: 不发时通知别的插件出错 {e!r}")
         for name in ("clear_result", "stop_event"):
             fn = getattr(event, name, None)
             if fn is not None:

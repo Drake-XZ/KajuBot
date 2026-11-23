@@ -706,6 +706,7 @@ class SmartChimeIn(Star):
             event.set_extra("_chime_in", "follow")
             event.set_extra("_chime_follow", follow)
             st.last_spoke = time.time()
+            self._arm_undo(event, st)
             st.partners[follow["sender"]] = time.time()
             yield event.request_llm(
                 prompt=event.message_str or follow["text"],
@@ -773,6 +774,7 @@ class SmartChimeIn(Star):
         st.last_spoke = now
         st.chime_times.append(now)
         event.set_extra("_chime_in", True)
+        self._arm_undo(event, st)
         yield event.request_llm(
             prompt=event.message_str,
             session_id=event.session_id,
@@ -937,6 +939,30 @@ class SmartChimeIn(Star):
         # 放进 system prompt：不会被写进对话历史
         req.system_prompt = (req.system_prompt or "") + "\n\n" + note
 
+    def _arm_undo(self, event: AstrMessageEvent, st) -> None:
+        """插话 / 接着聊先记了冷却；后面别的插件决定不发（kaju_style 大脑说"不用回"会停掉事件，
+        drop_skip 就轮不到），就通过 _on_hush 叫回来退掉。
+        （2026-11-23 群里 6 次大脑都说不回，每次照样冷却 60 秒、占每小时次数，冷却里的几波直接丢了）"""
+        event.set_extra("_chime_set_spoke", st.last_spoke)
+        hooks = list(event.get_extra("_on_hush") or [])
+        hooks.append(lambda: self._undo_chime(event, "大脑说不用回"))
+        event.set_extra("_on_hush", hooks)
+
+    def _undo_chime(self, event: AstrMessageEvent, why: str = "") -> bool:
+        """这次插话 / 接着聊没说出口：冷却和每小时次数退回去。这期间她真说过话（或又被叫）就不动冷却。"""
+        mode = event.get_extra("_chime_in")
+        if not mode or event.get_extra("_chime_undone"):
+            return False
+        event.set_extra("_chime_undone", True)
+        st = self._groups[event.unified_msg_origin]
+        if st.last_spoke == event.get_extra("_chime_set_spoke"):
+            st.last_spoke = float(event.get_extra("_chime_prev_spoke") or 0.0)
+        if mode is True and st.chime_times:
+            st.chime_times.pop()
+        if why:
+            logger.info(f"smart_chime_in: {why}，这次不算冷却和次数")
+        return True
+
     @filter.on_llm_response(priority=100000)
     async def drop_skip(self, event: AstrMessageEvent, resp: LLMResponse):
         if not event.get_extra("_chime_in"):
@@ -947,13 +973,11 @@ class SmartChimeIn(Star):
         # 她选择不说：不发送、不写历史，也不算进冷却
         logger.info(f"smart_chime_in: 佳树觉得插不上话，这次不说（{text[:30]}）")
         st = self._groups[event.unified_msg_origin]
-        st.last_spoke = float(event.get_extra("_chime_prev_spoke") or 0.0)
         if event.get_extra("_chime_in") == "follow":
             # 原来不是在跟她说话：别再把这个人的消息当成接着聊
             follow = event.get_extra("_chime_follow") or {}
             st.partners.pop(follow.get("sender"), None)
-        elif st.chime_times:
-            st.chime_times.pop()
+        self._undo_chime(event)
         resp.completion_text = ""
         event.clear_result()
         event.stop_event()

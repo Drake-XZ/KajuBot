@@ -123,8 +123,10 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         style._rewrite_on = lambda event: True
         return style
 
-    async def reply(self, style, text, group=False, brain_turn=True):
+    async def reply(self, style, text, group=False, brain_turn=True, on_hush=None):
         ev = AstrMessageEvent(text="明晚有空吗", group="222222222" if group else "")
+        if on_hush:
+            ev.set_extra("_on_hush", [on_hush])
         ev.set_extra("_ks_rw_ctx", ["兄长大人：明晚有空吗"])
         ev.set_extra("_ks_rw_title", "兄长大人")
         if brain_turn:
@@ -169,8 +171,10 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     async def test_group_skip(self):
         quiet = json.dumps({**PLAN, "回不回": "不回"}, ensure_ascii=False)
         style = self.make({"planner_skip": "group", "replan": False, "action_judge": False}, writes=["x"])
-        ev, out = await self.reply(style, quiet, group=True)
+        hushed = []
+        ev, out = await self.reply(style, quiet, group=True, on_hush=lambda: hushed.append(1))
         self.assertEqual(out, "")
+        self.assertEqual(hushed, [1])  # 插话插件登记的：退冷却（11-23）
         self.assertEqual(self.bodies, [])
         self.assertEqual(ev.get_extra("kaju_style_rewritten")["new"], "")
         style = self.make({"replan": False, "action_judge": False}, writes=["佳树明晚有空"])  # 默认 log：照样回
