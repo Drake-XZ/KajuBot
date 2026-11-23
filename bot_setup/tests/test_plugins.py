@@ -1878,6 +1878,27 @@ async def chime_tests():
         p.context.conversation_manager = Conv()
         return p
 
+    # 2026-11-23：插话交给大脑、大脑说不用回（kaju_style 停掉事件，drop_skip 轮不到）→ 冷却和每小时次数退回去
+    p = sci.SmartChimeIn(Context(), {"quiet_seconds": 0.05, "base_chance": 1.0, "max_chance": 1.0})
+    p.context.conversation_manager = Conv()
+    st = p._groups[f"qq:GroupMessage:{G}"]
+    e = msg(QUEEN, "来点作用吧", "画一个鹈鹕骑自行车吗")
+    expect("chime: asks brain", await run(p, e), [("LLM", "画一个鹈鹕骑自行车吗")])
+    expect("chime: cooldown armed", (st.last_spoke > 0, len(st.chime_times)), (True, 1))
+    for hook in e.get_extra("_on_hush"):
+        hook()
+    expect("brain said no: cooldown undone", (st.last_spoke, len(st.chime_times)), (0.0, 0))
+    for hook in e.get_extra("_on_hush"):  # 叫两遍也只退一次
+        hook()
+    expect("undo only once", len(st.chime_times), 0)
+    # 这期间她真说过话（冷却被别的事改过）：冷却不动
+    e = msg(QUEEN, "来点作用吧", "到底是哪家的pro")
+    await run(p, e)
+    st.last_spoke = spoke = st.last_spoke + 1
+    for hook in e.get_extra("_on_hush"):
+        hook()
+    expect("spoke meanwhile: keep cooldown", st.last_spoke, spoke)
+
     # 她 01:58 回过兄长大人、01:59 回过女王大人；02:00 女王大人 "，，，" 接着 @兄长大人 "还会发空间啊"
     p = plugin()
     st = p._groups[f"qq:GroupMessage:{G}"]
