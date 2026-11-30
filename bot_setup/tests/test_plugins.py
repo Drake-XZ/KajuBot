@@ -2418,6 +2418,40 @@ async def chime_call_only_tests():
         await p.wake_catch_up(w, req)
         expect(f"call only note absent: {text} {over}", "叫了你一声" in req.system_prompt, False)
 
+    # 11-30：上一轮重想（_replan）已经看过同一人排队中的 @ 消息并真的发了回复 → 排队那轮不再重复回
+    p = plugin()
+    prev = msg(QUEEN, "来点作用吧", "了")
+    w = msg(QUEEN, "来点作用吧", "跑步机", wake=True)
+    await run(p, w)
+    prev.set_extra("_ks_replan_covered", (_time.time() + 0.01, {QUEEN}))
+    await p.mark_spoke(prev)
+    req = ProviderRequest("SYS")
+    await p.wake_catch_up(w, req)
+    expect("replan covered: queued wake dropped", (w.is_stopped(), w.is_at_or_wake_command), (True, False))
+
+    # 别人的唤醒 / 重想之后同一个人又发了新话 → 照常回，不误拦
+    p = plugin()
+    other = msg("999999999", "路人", "佳树帮我看看", wake=True)
+    await run(p, other)
+    prev = msg(QUEEN, "来点作用吧", "了")
+    prev.set_extra("_ks_replan_covered", (_time.time() + 0.01, {QUEEN, "999999999"}))
+    await p.mark_spoke(prev)
+    req = ProviderRequest("SYS")
+    await p.wake_catch_up(other, req)
+    expect("replan covered: other sender still answered", other.is_stopped(), False)
+
+    p = plugin()
+    w2 = msg(QUEEN, "来点作用吧", "跑步机", wake=True)
+    await run(p, w2)
+    cov_t = _time.time() + 0.01
+    prev = msg(QUEEN, "来点作用吧", "了")
+    prev.set_extra("_ks_replan_covered", (cov_t, {QUEEN}))
+    await p.mark_spoke(prev)
+    p._groups[UMO].recent.append({"sender": QUEEN, "text": "又发了新话", "t": cov_t + 1.0})
+    req = ProviderRequest("SYS")
+    await p.wake_catch_up(w2, req)
+    expect("replan covered: newer follow-up still answered", w2.is_stopped(), False)
+
 
 asyncio.run(chime_call_only_tests())
 

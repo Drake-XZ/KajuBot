@@ -457,8 +457,9 @@ class StyleMind:
         day, hm = (hit.get("d"), hit.get("t")) if hit else (now.strftime("%Y-%m-%d"), now.strftime("%H:%M"))
         if rich and hit:  # 这一句也带上引用 / @她 / 图片内容（引用从记录里拿，不用 current 后面拼的那段）
             current = longctx.marked({**hit, "x": (event.message_str or "").replace("\n", " / ")[:160]}, title_of, me)
+        after = [r for r in recs[end + 1:] if str(r.get("u")) == "self"] if hit is not None else []
         return longctx.from_log(recs[:end], title_of, current=(day, hm, sender_title, current),
-                                max_lines=max_lines, max_chars=max_chars, me=me, rich=rich)
+                                max_lines=max_lines, max_chars=max_chars, me=me, rich=rich, after=after)
 
     def _group_ctx(self, event: Turn, title_of) -> list[str] | None:
         """群聊：这一句之前的几行群聊（称呼：话），和训练时群聊样本一样（build_layered.group_samples 取前 8 行）。
@@ -548,6 +549,7 @@ class StyleMind:
         new = self._arrived_since(event)
         if req is None or not new:
             return plan
+        seen_t = time.time()
         title_of = lambda qq, name: self._address_of(qq, name) if qq else "身份不明"  # noqa: E731
         lines = [f"{r.get('t', '')} {title_of(str(r.get('u') or ''), str(r.get('n') or ''))}：{longctx._clean(longctx.marked(r, title_of, replyer.ME_LABEL))}".strip()
                  for r in new[-8:]]
@@ -575,6 +577,9 @@ class StyleMind:
         if cur:
             _REPLYER_CTX.set(list(cur) + lines)
         event.set_extra("_ks_replan_ctx", short)
+        uids = {str(r.get("u") or "") for r in new[-8:] if str(r.get("u") or "")}
+        if uids:
+            event.set_extra("_ks_replan_covered", (seen_t, uids))
         return again
 
     async def _action_judge(self, event: Turn, plan: dict, ctx: list[str]) -> dict:

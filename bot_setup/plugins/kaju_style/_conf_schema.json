@@ -93,8 +93,8 @@
         "type": "list",
         "description": "回复器用哪些模型：kaju_data/accounts/text_models.json 里的名字前缀，从前往后试",
         "default": [
-          "bb-api · claude-sonnet-5",
-          "hardysapi · claude-sonnet-5-5"
+          "hardysapi · claude-sonnet-5-5",
+          "bb-api · claude-sonnet-5"
         ]
       },
       "replyer_timeout": {
@@ -109,13 +109,18 @@
       },
       "replyer_example_min": {
         "type": "float",
-        "description": "例子和对方这句至少多像才放（bge-m3 余弦；11-19 起只拿对方这句去比，太不像的宁可不放）",
-        "default": 0.5
+        "description": "例子和对方这句至少多像才放（bge-m3 余弦；11-19 起只拿对方这句去比，11-30 提到 0.62 避免不相关的老例句混进来）",
+        "default": 0.62
       },
       "replyer_live_max": {
         "type": "int",
         "description": "从她真实聊天里学到的例句（kaju_learn 每晚挑）一轮最多放几句；0 = 不用",
         "default": 2
+      },
+      "replyer_old_max": {
+        "type": "int",
+        "description": "早期老例句（src = curated_old）一轮最多放几句；0 = 不用",
+        "default": 1
       },
       "replyer_embed_url": {
         "type": "string",

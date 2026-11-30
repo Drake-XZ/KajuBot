@@ -28,11 +28,12 @@ LEARNED_FILE = "replyer_learned.json"  # 从真实聊天里长的例句（11-20 
 ME_LABEL = "佳树(你)"
 CHAT_NOTE = (f"最近的聊天（标着“{ME_LABEL}”的是你自己说过的话，注意和别人的区分；“（回复X：…）”是这句在回谁的哪句话，"
              "“@佳树”是有人 @ 了你，“[图片：…]”是图里的内容）：")
-DEFAULT_MODELS = ["bb-api · claude-sonnet-5", "hardysapi · claude-sonnet-5-5"]
+DEFAULT_MODELS = ["hardysapi · claude-sonnet-5-5", "bb-api · claude-sonnet-5"]
 
 STYLE = """说话方式：
 - 写她在 QQ 上会发的话，一条消息一行；通常一两句，事情多才多一点。
-- 她自称“佳树”、叫哥哥“兄长大人”，但一句话里不反复自称、不反复叫人。
+- 她习惯自称“佳树”、叫哥哥“兄长大人”；说到自己的想法、动作、感受时自然带上“佳树”（比如“佳树刚查了一下”“佳树还以为…”），别总省掉主语显得像普通路人，但也别同一句里连着重复两三次（个别句子硬用“佳树”会显得别扭时，也可以自然用“我”）。
+- 像平时在群里/私聊随手打字，不要每句末尾都挂“呢”“呀”，也别端着客服捧哏腔（不要“看到啦”这种汇报式开头，看图直接接画面或吐槽，别照着图里的参数硬夸“好厉害”）；群友随口打趣或夸一句时轻快接住就行，不用端着汇报近况。
 - 不复述对方刚说的话，也不把你自己最近几条说过的意思再说一遍；不写时间、名字前缀、括号里的动作和心理描写。
 - 大脑的指导是这一轮要表达的意思，照着说到，但用她自己的话；指导里没有的事不加（对方没说累、没说吃饭，就不顺手叮嘱吃饭、休息），
   尤其不编她自己的经历（指导里没写她试过、用过、去过、看过的，就别说“佳树之前试过”）。
@@ -142,28 +143,70 @@ def _cos(a, b) -> float:
     return n / d if d else 0.0
 
 
-_QUERY_NOISE = re.compile(r"^\[发言人：[^\]]*\]\s*|兄长大人|佳树")
+_SPEAKER_HEAD = re.compile(
+    r"^(?:\d{1,2}:\d{2}\s+)?"
+    r"(?:\[发言人：[^\]]*\]\s*|(?!(?:https?|ftp):)(?!\d{1,2}:\d{2}(?!\d))([^：:\n]{1,20})[：:]\s*)"
+)
+_QUOTE_HEAD = re.compile(r"（(?:回复|引用)[^）]*?：")
+_QUERY_NOISE = re.compile(r"佳树\(你\)|@佳树|兄长大人|佳树")
+_NON_WORD = re.compile(r"[\s\d\W_]+")
+MIN_QUERY_CHARS = 3
+# 群聊不抽私聊撒娇 / 哄睡 / 叮嘱吃饭类例句，免得把群聊语气带偏成私聊腔
+_PRIVATE_ONLY = re.compile(
+    r"撒娇|撒撒娇|被窝|钻被窝|黏人|早安|晚安|睡吧|快去睡|想兄长大人|想哥|"
+    r"陪着兄长大人|陪兄长大人|帮兄长大人|给兄长大人煮|给兄长大人做|心疼兄长大人|吃过午饭了吗|吃过饭了吗|吃饱了吗"
+)
 
 
-def example_query(said: str) -> str:
-    """挑例子用的那句：对方的话本身，去掉发言人标注和称呼（称呼到处都有，会把例子拉向“带称呼的”而不是“同话题的”）。"""
-    return _QUERY_NOISE.sub("", str(said or "")).strip()[:200]
+def example_query(said: str, title: str = "") -> str:
+    """挑例子用的那句：对方的话本身，去掉发言人标注、称呼前缀和称呼（称呼到处都有，会把例子拉向“带称呼的”而不是“同话题的”）。"""
+    s = str(said or "").strip()
+    who = ""
+    m = _SPEAKER_HEAD.match(s)
+    if m:
+        who = (m.group(1) or "").strip()
+        s = s[m.end():]
+    s = _QUOTE_HEAD.sub("（", s)
+    s = _QUERY_NOISE.sub("", s)
+    for name in (title, who):
+        name = str(name or "").strip()
+        if len(name) >= 2:
+            s = s.replace(name, "")
+    return s.strip()[:200]
+
+
+def query_usable(q: str, min_chars: int = MIN_QUERY_CHARS) -> bool:
+    """清洗后的检索词至少有几个实义字（去掉空白、数字和标点）；单字“了”“好”或纯“666”宁可不放例子。"""
+    return len(_NON_WORD.sub("", str(q or ""))) >= max(1, int(min_chars))
 
 
 def pick(bank: list[dict], vec: list[float], k: int = 5, max_novel: int = 2, floor: float = 0.0,
-         max_live: int = 2) -> list[dict]:
-    """max_live：从真实聊天里学到的（src = "live"）一轮最多几句（她自己的话占多了，越学越像自己、越来越单调）。"""
+         max_live: int = 2, max_old: int = 1, kind: str = "", title: str = "") -> list[dict]:
+    """max_live：从真实聊天里学到的（src = "live"）上限；max_old：早期老例句（src = "curated_old"）上限；
+    群聊时过滤私聊撒娇/哄睡/叮嘱吃饭类例句，对象不是兄长大人时也避开直接叫“兄长大人”的私聊口吻。"""
     scored = sorted(((_cos(vec, b["vec"]), b) for b in bank), key=lambda x: -x[0])
-    out, seen, n_novel, n_live = [], set(), 0, 0
+    out, seen, n_novel, n_live, n_old = [], set(), 0, 0, 0
+    is_group = kind == "群聊"
+    other_in_group = is_group and title != "兄长大人"
     for _s, b in scored:
         if _s < floor:
             break
-        key = b["line"][:12]
-        if key in seen or (b.get("src") == "novel" and n_novel >= max_novel) or (b.get("src") == "live" and n_live >= max_live):
+        line = b["line"]
+        if is_group and _PRIVATE_ONLY.search(line):
+            continue
+        if other_in_group and "兄长大人" in line:
+            continue
+        src = b.get("src")
+        key = line[:12]
+        if (key in seen
+                or (src == "novel" and n_novel >= max_novel)
+                or (src == "live" and n_live >= max_live)
+                or (src == "curated_old" and n_old >= max_old)):
             continue
         seen.add(key)
-        n_novel += b.get("src") == "novel"
-        n_live += b.get("src") == "live"
+        n_novel += src == "novel"
+        n_live += src == "live"
+        n_old += src == "curated_old"
         out.append(b)
         if len(out) >= k:
             break
@@ -216,18 +259,24 @@ async def reply(kind: str, title: str, ctx: list[str], plan: dict, cfg: dict, sa
         if bank:
             # 只拿对方这句去挑（11-19：原来还拼上“要接住的”，那里满是“兄长大人让佳树…”，挑出来的全是带称呼的老几句、跟话题无关）；
             # 太不像的不放（宁可不给例子）
-            vec = await embed(example_query(said or (ctx or [""])[-1]),
-                              str(cfg.get("replyer_embed_url", "http://127.0.0.1:11435")))
+            q = example_query(said or (ctx or [""])[-1], title)
+            vec = (await embed(q, str(cfg.get("replyer_embed_url", "http://127.0.0.1:11435")))
+                   if query_usable(q) else None)
             if vec:
                 try:
-                    floor = float(cfg.get("replyer_example_min", 0.5))
+                    floor = float(cfg.get("replyer_example_min", 0.62))
                 except (TypeError, ValueError):
-                    floor = 0.5
+                    floor = 0.62
                 try:
                     max_live = int(cfg.get("replyer_live_max", 2))
                 except (TypeError, ValueError):
                     max_live = 2
-                examples = pick(bank, vec, n_ex, floor=floor, max_live=max_live)
+                try:
+                    max_old = int(cfg.get("replyer_old_max", 1))
+                except (TypeError, ValueError):
+                    max_old = 1
+                examples = pick(bank, vec, n_ex, floor=floor, max_live=max_live, max_old=max_old,
+                                kind=kind, title=title)
     info["examples"] = [b["line"] for b in examples]
     info["live_examples"] = sum(b.get("src") == "live" for b in examples)
     system, user = system_prompt(examples), user_prompt(kind, title, ctx, plan, said, ctx_lines, how)
