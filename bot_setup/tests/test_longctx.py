@@ -94,6 +94,13 @@ class LiveTest(unittest.TestCase):
         self.assertTrue(out[-1].endswith(" 兄长大人：佳树在吗"))
         self.assertIsNone(self._fake([])(self._ev(None, "1", "x"), "x"))
 
+    def test_queued_turn_sees_newer_self_reply(self):
+        """11-30：排队中的消息在记录里排在佳树刚发出去的回复前面，回复器前文要能看到她刚说过的那句。"""
+        recs = [{"d": "2026-11-30", "t": "17:17", "c": "g9", "u": "1", "n": "女王", "x": "跑步机"},
+                {"d": "2026-11-30", "t": "17:18", "c": "g9", "u": "self", "n": "佳树", "x": "看到啦，10%的坡度确实很累呢"}]
+        out = self._fake(recs)(self._ev(9, "1", "跑步机"), "跑步机")
+        self.assertEqual(out, ["【11-30】", "17:17 兄长大人：跑步机", "17:18 佳树：看到啦，10%的坡度确实很累呢"])
+
 
 if __name__ == "__main__":
     unittest.main()

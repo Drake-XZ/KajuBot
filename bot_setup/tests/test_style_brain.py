@@ -45,6 +45,12 @@ class Pure(unittest.TestCase):
         self.assertIn("## Skills\n\n- documents", s)
         self.assertIn("【佳树的日记】昨天读了小说", s)
         self.assertTrue(brain.swap_persona("只有材料").startswith(brain.PLAN_BRAIN))
+        # 11-30：没有 ## Skills 时也不能把人设后面插件塞进去的【此刻的心情】/【这条消息】一起截掉
+        no_skills = "Safe.\n\n# Persona Instructions\n\n你叫温水佳树，初三。\n\n【此刻的心情】心情平常\n\n【这条消息】别重复"
+        s2 = brain.swap_persona(no_skills)
+        self.assertNotIn("你叫温水佳树，初三。", s2)
+        self.assertIn("【此刻的心情】心情平常", s2)
+        self.assertIn("【这条消息】别重复", s2)
 
     def test_reference(self):
         r = brain.reference(PLAN)
@@ -356,6 +362,32 @@ class ReplyerPrompt(unittest.TestCase):
         far = [{"line": "远的", "src": "curated", "vec": [0, 1]}, {"line": "近的", "src": "curated", "vec": [1, 0]}]
         self.assertEqual([b["line"] for b in replyer.pick(far, [1, 0], k=4, floor=0.5)], ["近的"])
         self.assertEqual(replyer.example_query("[发言人：林一，QQ 111111111] 兄长大人问佳树配置"), "问配置")
+        # 11-30：去掉群聊称呼前缀（女王大人：）、时间、引用里的发言人称呼，别把例句检索锁死在早期认人模板上
+        self.assertEqual(replyer.example_query("女王大人：第一次爬", "女王大人"), "第一次爬")
+        self.assertEqual(replyer.example_query("17:17 女王大人：跑步机（引用佳树：女王大人在爬哪里呀）", "女王大人"), "跑步机（在爬哪里呀）")
+        self.assertEqual(replyer.example_query("女王大人：（回复佳树(你)：女王大人在爬哪里呀）@佳树 跑步机", "女王大人"), "（在爬哪里呀） 跑步机")
+        self.assertEqual(replyer.example_query("女王大人：佳树", "女王大人"), "")
+        self.assertEqual(replyer.example_query("https://example.com/a"), "https://example.com/a")
+        self.assertEqual(replyer.example_query("10:30开会"), "10:30开会")
+        # 11-30：短词跳过、curated_old 上限、群聊/私聊轻度隔离
+        self.assertFalse(replyer.query_usable("了"))
+        self.assertFalse(replyer.query_usable("好"))
+        self.assertFalse(replyer.query_usable("666！？"))
+        self.assertTrue(replyer.query_usable("第一次爬"))
+        self.assertTrue(replyer.query_usable("早上好"))
+        mix = [
+            {"line": "老例句甲", "src": "curated_old", "vec": [1, 0]},
+            {"line": "老例句乙", "src": "curated_old", "vec": [0.99, 0.01]},
+            {"line": "佳树想跟兄长大人撒撒娇嘛", "src": "curated", "vec": [0.98, 0.02]},
+            {"line": "兄长大人做饭辛苦了", "src": "curated", "vec": [0.97, 0.03]},
+            {"line": "哇这个真有意思", "src": "live", "vec": [0.96, 0.04]},
+        ]
+        g_other = replyer.pick(mix, [1, 0], k=5, max_old=1, kind="群聊", title="女王大人")
+        self.assertEqual([b["line"] for b in g_other], ["老例句甲", "哇这个真有意思"])
+        g_bro = replyer.pick(mix, [1, 0], k=5, max_old=1, kind="群聊", title="兄长大人")
+        self.assertEqual([b["line"] for b in g_bro], ["老例句甲", "兄长大人做饭辛苦了", "哇这个真有意思"])
+        priv = replyer.pick(mix, [1, 0], k=5, max_old=1, kind="私聊", title="兄长大人")
+        self.assertEqual([b["line"] for b in priv], ["老例句甲", "佳树想跟兄长大人撒撒娇嘛", "兄长大人做饭辛苦了", "哇这个真有意思"])
         self.assertEqual(replyer.clean("“在的兄长大人！”"), "在的兄长大人！")
         self.assertFalse(hasattr(replyer, "kind_of") or hasattr(replyer, "plan_from_card"))
 
@@ -476,6 +508,9 @@ class Replan(unittest.IsolatedAsyncioTestCase):
         finally:
             m._REPLYER_CTX.reset(tok)
         self.assertEqual(ev.get_extra("_ks_replan_ctx"), ["哆啦a梦学姐：和他说听不懂了"])
+        covered = ev.get_extra("_ks_replan_covered")
+        self.assertIsNotNone(covered)
+        self.assertIn("2", covered[1])
         self.assertEqual(self.asked[0][2], "大脑")
         self.assertIn("和他说听不懂了", self.asked[0][1])
 

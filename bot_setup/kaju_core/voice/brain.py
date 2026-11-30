@@ -173,7 +173,8 @@ def swap_persona(system_prompt: str, with_character: bool = False, meme: bool = 
     i = s.find(PERSONA_HEAD)
     if i < 0:
         return live_system(with_character, meme, meme_cats) + ("\n\n" + s if s else "")
-    j = s.find("\n#", i + len(PERSONA_HEAD))
+    m = re.search(r"\n(?:#|【|<!--)", s[i + len(PERSONA_HEAD):])
+    j = (i + len(PERSONA_HEAD) + m.start()) if m else -1
     return s[:i] + "# 你的任务\n\n" + live_system(with_character, meme, meme_cats) + ("\n" + s[j:] if j >= 0 else "")
 
 

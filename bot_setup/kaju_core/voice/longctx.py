@@ -87,15 +87,20 @@ def marked(r: dict, who_of, me: str = "佳树") -> str:
 
 
 def from_log(recs: list[dict], title_of, current: tuple | None = None, max_lines: int = MAX_LINES,
-             max_chars: int = MAX_CHARS, me: str = "佳树", rich: bool = False) -> list[str]:
+             max_chars: int = MAX_CHARS, me: str = "佳树", rich: bool = False,
+             after: list[dict] | None = None) -> list[str]:
     """kaju_life 的聊天记录（{"d": 日期, "t": "HH:MM", "u": QQ 或 "self", "n": 昵称, "x": 话}）→ 长前文。
-    title_of(uid, name) 给称呼（她自己写 me，回复器用“佳树(你)”）；current = (日期, 时间, 称呼, 话) 是对方刚说的那句（记录里还没有或对不上时补在最后）。
+    title_of(uid, name) 给称呼（她自己写 me，回复器用“佳树(你)”）；current = (日期, 时间, 称呼, 话) 是对方刚说的那句（记录里还没有或对不上时补在最后）；
+    after：排队期间她自己已经发出去的回复，按时间接在 current 后面，免得回复器看不见自己刚说过的话。
     rich：带上引用 / @她 / 图片内容（marked；回复器用，11-18 晚）。"""
-    items = []
-    for r in recs:
+    def _row(r: dict) -> tuple:
         uid = str(r.get("u") or "")
         who = me if uid == "self" else (title_of(uid, str(r.get("n") or "")) or str(r.get("n") or "") or "身份不明")
-        items.append((r.get("d"), r.get("t"), who, marked(r, title_of, me) if rich else r.get("x")))
+        return (r.get("d"), r.get("t"), who, marked(r, title_of, me) if rich else r.get("x"))
+
+    items = [_row(r) for r in recs]
     if current:
         items.append(current)
+    if after:
+        items.extend(_row(r) for r in after)
     return format_lines(items, max_lines, max_chars)
