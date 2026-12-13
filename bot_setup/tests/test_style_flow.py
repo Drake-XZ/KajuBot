@@ -243,6 +243,25 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await style.rewrite_reply(ev, resp)
         return ev, resp.completion_text
 
+    async def test_chime_keeps_plan_after_fast_check(self):
+        style = self.make({"action_judge": True, "replan": True}, writes=["那就聊聊小猫吧"])
+        ev = AstrMessageEvent(text="有什么轻松的话题吗", group="222222222")
+        ev.set_extra("_ks_how", "插话")
+        ev.set_extra("_chime_in", True)
+        ev.set_extra("_ks_rw_ctx", ["群友：有什么轻松的话题吗"])
+        ev.set_extra("_ks_rw_title", "群友")
+        ev.set_extra("_ks_brain", True)
+        ev.set_extra("_ks_brain_req", SimpleNamespace(prompt=ev.message_str, system_prompt=""))
+        style._arrived_since = lambda _: [{"u": "42", "n": "群友", "x": "想聊小动物"}]
+        style.body.generate_slot = AsyncMock(return_value='{"回不回":"回","为什么":"话题还在继续"}')
+        style._guard = AsyncMock(return_value=(False, "", True))
+        resp = LLMResponse(PLAN_JSON)
+        await style.rewrite_reply(ev, resp)
+        self.assertIn("小猫", resp.completion_text)
+        self.assertEqual(self.gens, [])
+        style.body.generate_slot.assert_awaited_once()
+        self.assertIn("想聊小动物", str(style._guard.await_args))
+
     async def test_brain_plan_goes_to_replyer(self):
         style = self.make(writes=["好呀，兄长大人想聊什么呢"])
         ev, out = await self.reply(style, PLAN_JSON)
