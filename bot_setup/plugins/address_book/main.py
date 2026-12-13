@@ -188,6 +188,9 @@ class AddressBook(Star):
             return [(t, self.address_of(t))] if t == self.owner or t in self._book or t in self._people else []
         if is_owner_title(t):
             return [(self.owner, OWNER_ADDRESS)]
+        reg_owner = people.owner()
+        if (not reg_owner or self.owner == reg_owner) and any(t.casefold() == a.casefold() for a in people.owner_aliases()):
+            return [(self.owner, OWNER_ADDRESS)]
         names: dict[str, set[str]] = {}
         for qq, e in self._book.items():
             names.setdefault(qq, set()).update(x for x in (e.get("address"), e.get("nickname")) if x)
@@ -385,6 +388,8 @@ class AddressBook(Star):
                     for q, n in mentioned.items()
                 )
             )
+        if (alias_note := people.owner_alias_note(self.owner)):
+            lines.append(f"- {alias_note}")
         lines.append("- 称呼表（自己要求过的特别称呼）：" + ("\n" + "\n".join(rows) if rows else "（暂无）"))
         return "\n".join(lines)
 

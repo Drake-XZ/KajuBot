@@ -277,12 +277,14 @@ class Router:
         except Exception:  # noqa: BLE001
             return None
 
-    def candidates(self, text_ok: bool = True) -> list[dict]:
+    def candidates(self, text_ok: bool = True, ids: list[str] | None = None) -> list[dict]:
         """text_ok=False（这条带图 / 视频 / 语音…）时，表里写了 "text_only": true 的（Claude）不参与。"""
         self._patch_providers()  # 后来才加载的提供方类（比如新加的原生 Gemini）也记上成绩
         m = self._model_cfg()
         table = load_table()
-        ids = [m.get("provider_id")] + list(m.get("fallback_provider_ids") or []) + list(table)
+        if ids is None:
+            ids = [m.get("provider_id")] + list(m.get("fallback_provider_ids") or []) + list(table)
+        active = {_pid(p): p for p in self._all_chat()}
         out, seen = [], set()
         for pid in ids:
             if not pid or pid in seen:
@@ -291,7 +293,7 @@ class Router:
             row = table.get(pid, {})
             if row.get("enabled") is False or (row.get("text_only") and not text_ok):
                 continue
-            prov = self._prov(pid)
+            prov = active.get(pid) if active else self._prov(pid)
             if prov is None or (getattr(prov, "provider_config", None) or {}).get("enable") is False:
                 continue
             out.append({"pid": pid, "account": account_of(prov), "slot": slot_of(prov),
@@ -299,11 +301,30 @@ class Router:
                         "think": row.get("think", ""), "secs": row.get("secs")})
         return out
 
+    def order_task(self, ids: list[str], timeout: float) -> list[str]:
+        candidates = self.candidates(ids=ids)
+        if not self.on():
+            return [c["pid"] for c in candidates]
+        cfg = {**self.get_cfg(), "budget_low": max(5.0, timeout * 0.45), "share_tiers": True}
+        health.configure(cfg.get("fail_streak"), cfg.get("cool_minutes"))
+        rows = [{**c, "big": False} for c in candidates]
+        return [c["pid"] for c in rank(rows, "low", cfg)]
+
+    def note_task(self, pid: str, ok: bool, secs: float, why: str = "",
+                  timeout_cancel: bool = False, big: bool = False) -> None:
+        """辅助任务短超时 / 输出不合格式时补记一次失败，避免 wait_for < CANCEL_COUNTS 导致路由永远不降权。"""
+        if timeout_cancel and secs >= CANCEL_COUNTS:
+            return
+        prov = self._prov(pid)
+        if prov is None:
+            return
+        self.note(prov, ok, secs, big, why)
+
     def order(self, want: str, text_ok: bool = True) -> list[dict]:
         cfg = dict(self.get_cfg())
         health.configure(cfg.get("fail_streak"), cfg.get("cool_minutes"))
-        # 2026-11-15：大请求没答上来的账号 15 分钟内每一档都靠后（探测成功不算）；没成绩的档借同模型别的档
-        cfg.setdefault("big_bad_minutes", 15)
+        # 2026-11-15：大请求没答上来的账号 12 小时（720 分钟，12-09 兄长定）内每一档都靠后（探测成功不算）；没成绩的档借同模型别的档
+        cfg.setdefault("big_bad_minutes", 720)
         cfg.setdefault("share_tiers", True)
         ranked = rank(self.candidates(text_ok), want, cfg)
         # 只认文字的不打头时也行；但后备里总要有能看图的：万一图没被先看成文字、原样留给了主模型
@@ -427,6 +448,8 @@ class Router:
                     return prov
                 _order.set([x["pid"] for x in ranked])
                 _want.set(want)
+                if hasattr(event, "set_extra"):
+                    event.set_extra("_kaju_brain_pid", _pid(first))
                 router._say(want, ranked)
                 return first
             except Exception as e:  # noqa: BLE001 - 挑不出来就照原样

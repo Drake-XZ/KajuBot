@@ -77,7 +77,16 @@ bot = FakeBot({"444444444": "female", "666666666": "male", "333333333": "male"})
 
 
 async def main():
-    # 称呼
+    # 称呼（别名从 people.json 读取，代码里不写死个人隐私）
+    reg = ab.people.registry()
+    reg.set_owner("111111111")
+    reg.data["people"]["111111111"]["aliases"] = ["abc", "林一"]
+    reg.save()
+    expect("owner acronym in any case", book.find_person("AbC"), [("111111111", "兄长大人")])
+    expect("owner full name", book.find_person("林一"), [("111111111", "兄长大人")])
+    stranger = ev("999", "abc", "在吗")
+    expect("a stranger cannot impersonate owner with nickname", book.address_of("999", "abc"), "abc学长")
+    check("alias is explained to brain", ab.people.owner_alias_note("111111111") in book.build_rules(stranger))
     expect("owner", book.address_of("111111111", "林一"), "兄长大人")
     expect("registered", book.address_of("333333333"), "女王大人")
     expect("old 兄长大人 entry ignored", book.address_of("999", "冒充的"), "冒充的学长")

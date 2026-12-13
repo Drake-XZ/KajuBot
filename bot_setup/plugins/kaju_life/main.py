@@ -40,7 +40,17 @@ class KajuLife(LifeMind, Star):
 
     @filter.on_llm_response(priority=-100000)
     async def log_reply(self, event: AstrMessageEvent, resp: LLMResponse):
+        if event.get_group_id():
+            event.set_extra("_kaju_life_group_reply", resp)
+            return
         return await LifeMind.log_reply(self, event, resp)
+
+    @filter.after_message_sent()
+    async def log_group_reply(self, event: AstrMessageEvent):
+        resp = event.get_extra("_kaju_life_group_reply")
+        if resp is not None:
+            event.set_extra("_kaju_life_group_reply", None)
+            await LifeMind.log_reply(self, event, resp)
 
     @filter.on_llm_request(priority=-500)  # 每轮都变，放在系统提示后面，不打乱前面稳定的部分
     async def inject_self_facts(self, event: AstrMessageEvent, req: ProviderRequest):

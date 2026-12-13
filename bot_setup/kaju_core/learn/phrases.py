@@ -21,7 +21,7 @@ NOISE = re.compile(r"^\[(图片|表情|视频|语音|文件[^\]]*|动画表情|�
 # 模型漏掉时的兜底：亲昵撒娇的说法不进库（只管进不进参考库，不碰她说出去的话）
 CLINGY = re.compile(r"抱抱|亲亲|么么|贴贴|想兄长|想你|最喜欢兄长|喜欢兄长|黏|撒娇|^兄长大人[~～]")
 # 兄长不喜欢的说法不进参考库（11-14 笑用 wwww 不用哈哈哈；11-20 不道歉过头）
-NOT_HER = re.compile(r"哈哈|不好意思|对不起|抱歉")
+NOT_HER = re.compile(r"哈哈|不好意思|对不起|抱歉|哪门子|小迷糊|怎么搞|好吗[！!？?]|薅羊毛|羊毛可以薅|确实很抽象")
 AI_TALK = re.compile(r"(?<![A-Za-z])AI(?![A-Za-z])|人工智能|机器人|模型|训练|算法|提示词", re.I)
 
 SYSTEM = "你在帮 QQ 上的聊天角色“佳树”（初三女生）从她自己说过的话里挑说得好的，给以后写回复当参考。只输出 JSON。"
@@ -30,8 +30,7 @@ PROMPT = """下面是她昨天说过的几句话，每句带着前后的聊天�
 1. 效果好：后面有人接着她这句聊下去（回她、被逗笑、认同、顺着往下说）。没人理、被纠正、对方说没懂、她自己后来改口道歉的，不挑。
 2. 话本身好：像真人在 QQ 上随口说的，口气自然、不啰嗦；接住了对方，不是复述对方的话、不是解说员式的总结、不是长篇说明。
 3. 说法换个场合也能借鉴（不是只靠某件具体的事才成立的一句事实）。
-特别留意有她自己味道的：口气和小反应很鲜活的（被打趣时结巴、嘴硬、害羞，比如“才、才没有呢！”；语气词、标点用得有意思的）。
-这种比平平的、只是正确的回答（“确实很抽象呀”）更值得挑。被人打趣时嘴硬害羞不算恋爱暧昧。
+优先挑她自然用具体称呼或自称“佳树”、温柔接住对方的句子。害羞或俏皮只是偶尔的小反应；群友的梗、起哄口气和短促附和不当作她的说话样本。
 不挑：亲昵、撒娇、讨好、恋爱暧昧的话（想兄长、要抱抱、“兄长大人~”这种）；说自己是不是 AI、机器人的，或从 AI、模型训练的角度说话的；
 她编的自己的经历（说得像自己用过、试过、去过）；懂得超过初三学生的（技术、AI 模型这些说得头头是道，或像“某某模型确实容易这样”那样说得像很熟）；说错了事实的；
 道歉、认错的话（“不好意思”“对不起”）；用“哈哈哈”笑的（她笑用“wwww”）。
@@ -92,6 +91,10 @@ def parse(out: str) -> list[dict]:
     return [x for x in (d.get("picks") if isinstance(d, dict) else None) or [] if isinstance(x, dict)]
 
 
+def voice_fit(line: str) -> bool:
+    return bool(line and not (CLINGY.search(line) or AI_TALK.search(line) or NOT_HER.search(line)))
+
+
 def check(picks: list[dict], lines: dict[str, dict]) -> list[dict]:
     """模型挑的 → 能用的 {situation, line, why, key}；编号对不上、不是她说的、接的不是别人前面那句、太短太长、亲昵/AI 话的不要。
     lines: {L编号: {"self", "text"（原文）, "chat", "i"（当天行序）}}"""
@@ -115,7 +118,7 @@ def check(picks: list[dict], lines: dict[str, dict]) -> list[dict]:
             line = " / ".join(parts[k - 1] for k in keep)
         if not (4 <= len(line) <= 90) or len(sit) < 2 or NOISE.match(sit) or line in seen:
             continue
-        if CLINGY.search(line) or AI_TALK.search(line) or NOT_HER.search(line):
+        if not voice_fit(line):
             continue
         seen.add(line)
         out.append({"situation": sit, "line": line, "why": str(p.get("好在哪", ""))[:20], "chat": me["chat"]})

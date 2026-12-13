@@ -58,6 +58,61 @@ class AstrBodySlots(unittest.TestCase):
         finally:
             slots.table = real
 
+    def test_task_route_uses_fresh_candidates_and_falls_back(self):
+        from kaju_astr import AstrBody
+        from unittest.mock import patch
+
+        calls = []
+
+        async def generate(chat_provider_id, **kw):
+            calls.append(chat_provider_id)
+            if chat_provider_id == "fast":
+                return SimpleNamespace(role="err", completion_text="upstream unavailable")
+            return SimpleNamespace(role="assistant", completion_text="ok")
+
+        body = AstrBody(SimpleNamespace(llm_generate=generate))
+        orders = []
+
+        def rank(ids, timeout):
+            orders.append((ids, timeout))
+            return list(reversed(ids))
+
+        body.find = lambda attr: SimpleNamespace(task_model_order=rank)
+        with patch.object(slots, "providers", side_effect=[["backup", "fast"], ["fresh"]]):
+            self.assertEqual(asyncio.run(body.generate_slot("guard", "test", "", 1)), "ok")
+            self.assertEqual(asyncio.run(body.generate_slot("guard", "test", "", 1)), "ok")
+        self.assertEqual(calls, ["fast", "backup", "fresh"])
+        self.assertEqual(orders, [(["backup", "fast"], 1), (["fresh"], 1)])
+
+    def test_task_route_validates_output_and_notes_short_timeouts(self):
+        from kaju_astr import AstrBody
+        from unittest.mock import patch
+
+        noted = []
+
+        async def generate(chat_provider_id, **kw):
+            if chat_provider_id == "slow":
+                await asyncio.sleep(0.3)
+                return SimpleNamespace(role="assistant", completion_text='{"bad": false}')
+            if chat_provider_id == "prose":
+                return SimpleNamespace(role="assistant", completion_text="你的改写很自然！")
+            return SimpleNamespace(role="assistant", completion_text='{"bad": false}')
+
+        body = AstrBody(SimpleNamespace(llm_generate=generate))
+        helper = SimpleNamespace(
+            task_model_order=lambda ids, timeout: list(ids),
+            note_task_result=lambda pid, ok, secs, why="", timeout_cancel=False, big=False: noted.append(
+                (pid, ok, why, timeout_cancel)
+            ),
+        )
+        body.find = lambda attr: helper if hasattr(helper, attr) else None
+        with patch.object(slots, "providers", return_value=["slow", "prose", "good"]):
+            out = asyncio.run(
+                body.generate_slot("guard", "test", "", 0.4, validate=lambda s: s.startswith("{"))
+            )
+        self.assertEqual(out, '{"bad": false}')
+        self.assertEqual([(p, ok, tc) for p, ok, _, tc in noted], [("slow", False, True), ("prose", False, False)])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

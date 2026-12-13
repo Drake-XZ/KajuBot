@@ -46,6 +46,7 @@ import zoneinfo
 from typing import Any
 from kaju_core.slots import slot_model  # noqa: E402  每项工作一格（11-18）
 from kaju_core import parts, paths, people  # noqa: E402
+from kaju_core.life.diary import read_captions  # noqa: E402
 from kaju_core.learn import book as B  # noqa: E402
 from kaju_core.learn import extract as X  # noqa: E402
 from kaju_core.learn import reading as R  # noqa: E402
@@ -517,8 +518,30 @@ class LearnMind:
         else:
             call = labels.get(qq, "")
             who = f"{r.get('n') or '某人'}({qq})" + (f"（{call}）" if call and call != r.get("n") else "")
-        text = str(r.get("x", "")).replace("\n", " / ")[:240]
+        text = self._chat_text(r)
         return f"{idx}. [{r.get('t', '')}] {who}: {text}" if idx is not None else f"[{r.get('t', '')}] {who}: {text}"
+
+    @staticmethod
+    def _chat_text(row: dict) -> str:
+        text = str(row.get("x", "")).replace("\n", " / ")[:240]
+        for caption in (row.get("cap") or [])[:4]:
+            desc = "[图片描述：" + " ".join(str(caption).split())[:300] + "]"
+            text = text.replace("[图片]", desc, 1) if "[图片]" in text else f"{text} {desc}"
+        return text
+
+    def _with_captions(self, rows: list[dict]) -> list[dict]:
+        folder = os.path.dirname(self._life_log_dir())
+        by_day = {}
+        out = []
+        for row in rows:
+            if row.get("i") and "ts" in row:
+                day = self._day(row["ts"])
+                if day not in by_day:
+                    by_day[day] = read_captions(folder, day)
+                if caps := by_day[day].get(row["i"]):
+                    row = {**row, "cap": caps}
+            out.append(row)
+        return out
 
     def _place(self, chat: str, labels: dict) -> tuple[str, str]:
         """(给模型看的地方, 记在本子上的"在哪儿知道的")"""
@@ -545,12 +568,15 @@ class LearnMind:
         return out
 
     async def _learn_chat(self, chat: str, batch: list[dict], now: float) -> tuple[int, bool]:
-        if not self._worth(batch):
+        tail = self._state["tail"].get(chat, [])[-6:]
+        rows = self._with_captions([*tail, *batch])  # 图比原消息晚落盘，提取前再按消息 ID 关联
+        prev, batch = rows[:len(tail)], rows[len(tail):]
+        if not self._worth(batch) and not any(r.get("cap") and r.get("u") != "self" for r in batch):
             return 0, False
         labels = self.labels()
-        before = "\n".join(self._fmt(r, labels) for r in self._state["tail"].get(chat, [])[-6:])
+        before = "\n".join(self._fmt(r, labels) for r in prev)
         lines = "\n".join(self._fmt(r, labels, i + 1) for i, r in enumerate(batch))
-        known = await self._known_for(" ".join(str(r.get("x", "")) for r in batch))
+        known = await self._known_for(" ".join(self._chat_text(r) for r in rows))
         place, how = self._place(chat, labels)
         data = B.parse_json(await self._ask(X.CHAT_SYSTEM, X.chat_prompt(place=place, before=before, lines=lines, known=known)))
         if data is None:

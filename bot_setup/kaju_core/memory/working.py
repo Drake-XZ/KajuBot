@@ -33,6 +33,7 @@ NOTE_SYSTEM = """你是 QQ 聊天角色"佳树"的速记员。根据【旧备忘
 
 要记的（只记跟最近正在聊的话题有关、对接下来聊天有用的具体信息）：
 - 现在在聊什么、在跟谁聊（用对话里的昵称）。
+- 对方刚提到的眼下情况、安排或打算（比如在实习、明天要早起、要去哪、刚做完什么），免得下一句接不上。
 - 已经弄清的事实和对应关系：外号/缩写/谐音指的是什么，"最上面那只""第二张图""他说的那个"指的是什么。
 - 图片内容：按位置/顺序记，带上看得到的图标、属性、文字、数字。图片的自动描述经常认错名字（尤其是角色、宝可梦），但图标颜色、位置一般是对的；和群友说的对不上时以群友为准。
 - 有清单类的东西（队伍、名单、选项、几张图……）时，合成一张逐项对照表：每一项写"目前最可能是什么 + 依据"（图第几个、什么图标/属性、谁说的、佳树猜的），把图片、群友的话、佳树的推断对到一起。比如群友说的外号对得上某一项的属性，就写进那一项。
@@ -53,7 +54,7 @@ NOTE_SYSTEM = """你是 QQ 聊天角色"佳树"的速记员。根据【旧备忘
 - ……
 没弄清：
 - ……（没有就省略这一节）
-- 如果最近对话只是寒暄闲聊、没有需要记的东西，就只输出：无"""
+- 如果最近对话只是纯打招呼、晚安、表情这类没有具体信息的寒暄，且旧备忘里也没有还用得上的内容，就只输出：无"""
 
 NOTE_FOR_REPLY = (
     "【刚才聊天的备忘】下面是你自己边聊边记的要点（最近对话里已经说过、推断过、确认过的事）。"
@@ -237,12 +238,17 @@ class WorkingMemo:
         note = (note or "").strip()
         if not note:
             return
-        if len(note) > max_chars * 2:
+        if note in ("无", "（无）", "暂无"):
+            note = "无"
+        elif len(note) > max_chars * 2:
             note = note[: max_chars * 2]
         cid = await self.body.conversation_id(umo)
         self._notes[umo] = {"note": note, "updated": time.time(), "cid": cid}
         self._save()
-        self.log.info(f"memory_weight: {umo} 工作记忆备忘已更新（{len(note)} 字，{time.time() - t0:.1f}s）: {note[:80]!r}")
+        if note == "无":
+            self.log.info(f"memory_weight: {umo} 工作记忆备忘已清空（{time.time() - t0:.1f}s，本轮无新要点）")
+        else:
+            self.log.info(f"memory_weight: {umo} 工作记忆备忘已更新（{len(note)} 字，{time.time() - t0:.1f}s）: {note[:80]!r}")
 
     async def describe(self, umo: str) -> str:
         """Text for the /佳树备忘 admin command."""

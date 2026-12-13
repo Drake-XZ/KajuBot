@@ -150,3 +150,90 @@
          provider_id = await self.resolve_chat_provider_id(unified_msg_origin)
          if not provider_id:
              raise RuntimeError("chat provider is not configured")
+--- a/memorix/core/utils/episode_segmentation_service.py
++++ b/memorix/core/utils/episode_segmentation_service.py
+@@ -74,18 +74,22 @@
+ 
+         start = raw.find("{")
+         end = raw.rfind("}")
+-        if start >= 0 and end > start:
+-            candidate = raw[start : end + 1]
+-            data = json.loads(candidate)
+-            if isinstance(data, dict):
+-                return data
++        candidate = raw[start : end + 1] if (start >= 0 and end > start) else ""
++        if candidate:
++            try:
++                data = json.loads(candidate)
++                if isinstance(data, dict):
++                    return data
++            except Exception:
++                pass
+ 
+         try:
+             from json_repair import repair_json
+ 
+-            repaired = repair_json(raw, return_objects=True)
+-            if isinstance(repaired, dict):
+-                return repaired
++            for target in ([candidate, raw] if candidate else [raw]):
++                repaired = repair_json(target, return_objects=True)
++                if isinstance(repaired, dict):
++                    return repaired
+         except Exception:
+             pass
+ 
+--- a/memorix/core/storage/metadata_store.py
++++ b/memorix/core/storage/metadata_store.py
+@@ -6379,6 +6379,7 @@
+             )
+ 
+             inserted_count = 0
++            seen_episode_ids = set()
+             for raw_payload in payloads:
+                 title = str(raw_payload.get("title", "") or "").strip()
+                 summary = str(raw_payload.get("summary", "") or "").strip()
+@@ -6406,6 +6407,9 @@
+                         sort_keys=True,
+                     )
+                     episode_id = compute_hash(seed)
++                if episode_id in seen_episode_ids:
++                    continue
++                seen_episode_ids.add(episode_id)
+ 
+                 participants = [
+                     str(item).strip()
+@@ -6451,6 +6455,22 @@
+                         paragraph_count, llm_confidence, segmentation_model, segmentation_version,
+                         created_at, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++                    ON CONFLICT(episode_id) DO UPDATE SET
++                        source = excluded.source,
++                        title = excluded.title,
++                        summary = excluded.summary,
++                        event_time_start = excluded.event_time_start,
++                        event_time_end = excluded.event_time_end,
++                        time_granularity = excluded.time_granularity,
++                        time_confidence = excluded.time_confidence,
++                        participants_json = excluded.participants_json,
++                        keywords_json = excluded.keywords_json,
++                        evidence_ids_json = excluded.evidence_ids_json,
++                        paragraph_count = excluded.paragraph_count,
++                        llm_confidence = excluded.llm_confidence,
++                        segmentation_model = excluded.segmentation_model,
++                        segmentation_version = excluded.segmentation_version,
++                        updated_at = excluded.updated_at
+                     """,
+                     (
+                         episode_id,
+@@ -6471,6 +6491,10 @@
+                         created_ts,
+                         updated_ts,
+                     ),
++                )
++                cursor.execute(
++                    "DELETE FROM episode_paragraphs WHERE episode_id = ?",
++                    (episode_id,),
+                 )
+                 cursor.executemany(
+                     """

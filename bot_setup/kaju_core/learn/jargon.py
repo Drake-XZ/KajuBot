@@ -24,9 +24,9 @@ PROMPT = """下面是一个 QQ 群一天的聊天（每行前面有编号，L �
 已经记着的（意思一样就别重复写，意思有新的补充可以写同一个叫法）：
 {known}
 
-每条写：{{"叫法": "原样写", "别的写法": [...], "意思": "指的是什么（二十字以内）", "证据": "解释了它意思的那一行编号（别人说的 L 行），没人解释写空",
-"猜的": true 或 false（没人解释、是按上下文猜的就 true）}}
-不收：粗话、性相关的词、骂人的话、群友的私事（住哪、身体、感情）；大家都懂的普通词和正式名称本身（“Gemini”“GTA6”不算，“哈鸡米”“给他爱6”才算）；
+每条写：{{"叫法": "原样写", "别的写法": [...], "意思": "指的是什么（二十字以内）", "证据": "有人明确解释了它意思的那一行编号（别人说的 L 行；只是提了一嘴没解释就必须写空）",
+"猜的": true 或 false（没人明确解释、只是按上下文或常识猜的就 true）}}
+不收：粗话、性相关的词、骂人的话、群友的私事（住哪、身体、感情）；大家都懂的普通词、日常名词、货币/证件/地区名和正式名称本身（“Gemini”“GTA6”“日元”“在读证明”“美区账号”都不算，“哈鸡米”“给他爱6”这种外号/谐音/黑话才算）；
 产品的正式型号、版本号（“opus 5.5”“6.1 terra”这种）不算。说不出它到底指什么的（只能写“某个游戏”“某种设备”）就别写。
 输出 {{"jargon": [...]}}，没有就 {{"jargon": []}}。最多 8 条。
 
@@ -90,13 +90,16 @@ def add(d: dict, group: str, items: list[dict], lines: dict[str, dict], texts: l
         if len(term) < 2 or not meaning or OFF.search(term + meaning + "".join(aliases)) or VAGUE.search(meaning):
             st["dropped"] += 1
             continue
+        guessed = bool(it.get("猜的"))
         ev = lines.get(str(it.get("证据") or "").strip().upper())
-        explained = ev is not None and not ev.get("self")
+        explained = ev is not None and not ev.get("self") and not guessed
         uses = count_uses([term, *aliases], texts)
         if uses == 0:
             st["dropped"] += 1  # 这天群里根本没出现：多半是模型编的
             continue
-        e = next((x for x in rows if x.get("status") != "removed" and term.lower() in [n.lower() for n in names(x)]), None)
+        cand_low = {n.lower() for n in [term, *aliases] if len(n) >= 2}
+        e = next((x for x in rows if x.get("status") != "removed"
+                  and cand_low & {n.lower() for n in names(x) if len(n) >= 2}), None)
         if e is None:
             e = {"term": term, "aliases": aliases, "meaning": meaning, "sure": False, "uses": 0, "t0": now, "evidence": []}
             rows.append(e)

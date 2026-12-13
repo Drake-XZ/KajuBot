@@ -32,6 +32,22 @@ PENDING_CAPS = "_kaju_pending_caps"  # 这条还没记进聊天记录时先描�
 _ACTIVE = None  # 现在这份 Diary（插件重载会换新的）
 
 
+def read_captions(folder: str, day: str) -> dict:
+    out: dict = {}
+    try:
+        with open(os.path.join(folder, "log_caps", f"{day}.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict) and row.get("i") and row.get("cap"):
+                    out.setdefault(row["i"], []).append(row["cap"])
+    except FileNotFoundError:
+        pass
+    return out
+
+
 def note_caption(event, caption: str) -> None:
     """群里这条消息的图描述好了：记到聊天记录里这条后面（kaju_basics 调）。没记过这条就不管。"""
     if event is None or not caption:
@@ -309,21 +325,6 @@ class Diary:
         except Exception as exc:  # noqa: BLE001
             self.log.warning(f"kaju_life: 记图片描述失败: {exc}")
 
-    def _read_caps(self, day: str) -> dict:
-        out: dict = {}
-        try:
-            with open(os.path.join(self._dir, "log_caps", day + ".jsonl"), encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        r = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if r.get("i") and r.get("cap"):
-                        out.setdefault(r["i"], []).append(r["cap"])
-        except FileNotFoundError:
-            pass
-        return out
-
     def _read_log(self, day: str) -> list[dict]:
         path = os.path.join(self._dir, "log", day + ".jsonl")
         out = []
@@ -350,7 +351,7 @@ class Diary:
         except OSError:
             return []
         for day in reversed(days):  # 每条带上日期 "d"（11-17 写手看长前文要按天插日期行；别的用法不看它）
-            caps = self._read_caps(day)
+            caps = read_captions(self._dir, day)
             out = [dict(r, d=day, **({"cap": caps[r["i"]]} if r.get("i") in caps else {}))
                    for r in self._read_log(day) if r.get("c") == chat] + out
             if len(out) >= n:

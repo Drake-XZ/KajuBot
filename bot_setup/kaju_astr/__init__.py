@@ -99,26 +99,73 @@ class AstrBody(Body):
 
     async def generate(self, model_id: str, prompt: str, system: str = "", timeout: float | None = None) -> str:
         """调一个模型；它是主模型就按后备一个个试（第一个只给一部分时间，留给后备）。"""
-        chain = [model_id] + self._fallbacks(model_id)
-        loop = asyncio.get_event_loop()
-        end = loop.time() + timeout if timeout else None
+        return await self._generate_chain([model_id, *self._fallbacks(model_id)], prompt, system, timeout)
+
+    async def generate_slot(self, slot: str, prompt: str, system: str, timeout: float,
+                            validate=None) -> str:
+        from kaju_core import slots
+
+        ids = slots.providers(slot)
+        router = self.find("task_model_order")
+        if ids and router is not None:
+            chain = router.task_model_order(ids, timeout)
+        else:
+            chain = [pid for pid in ids if self.context.get_provider_by_id(pid) is not None]
+        if not chain:
+            pid = await self.model_id()
+            chain = [pid, *self._fallbacks(pid)] if pid else []
+        return await self._generate_chain(chain, prompt, system, timeout, tight=True, validate=validate)
+
+    def _note_task_fail(self, pid: str, secs: float, why: str, timeout_cancel: bool = False) -> None:
+        try:
+            note = self.find("note_task_result")
+            if note is not None:
+                note.note_task_result(pid, False, secs, why, timeout_cancel=timeout_cancel)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _generate_chain(self, chain: list[str], prompt: str, system: str,
+                              timeout: float | None, tight: bool = False, validate=None) -> str:
+        loop = asyncio.get_running_loop()
+        total = float(timeout or 0)
+        end = loop.time() + total if total else None
         last: Exception | None = None
         for i, pid in enumerate(chain):
             left = (end - loop.time()) if end else None
-            if left is not None and left <= 1:
+            if left is not None and left <= (0 if tight else 1):
                 break
             share = left
             if i + 1 < len(chain):  # 后面还有后备：这个最多给一部分时间（没给总时限时 45 秒）
-                share = max(8.0, left * 0.4) if left is not None else 45.0
+                if left is None:
+                    share = 45.0
+                elif tight:
+                    min_share = min(5.0, total * 0.4)
+                    min_tail = min(4.0, total * 0.25)
+                    share = min(left, max(min_share, left * 0.45))
+                    if left - share < min_tail:
+                        share = left
+                else:
+                    share = min(left, max(8.0, left * 0.4))
+            t0 = loop.time()
             try:
                 call = self.context.llm_generate(chat_provider_id=pid, prompt=prompt, system_prompt=system)
                 resp = await asyncio.wait_for(call, timeout=share) if share else await call
-                if getattr(resp, "role", "") == "err" and i + 1 < len(chain):
+                if getattr(resp, "role", "") == "err" and (tight or i + 1 < len(chain)):
                     raise RuntimeError(getattr(resp, "completion_text", "") or "模型报错")
+                result = getattr(resp, "completion_text", "") or ""
+                if tight and not result.strip():
+                    self._note_task_fail(pid, loop.time() - t0, "模型回复为空")
+                    raise RuntimeError("模型回复为空")
+                if validate is not None and not validate(result):
+                    self._note_task_fail(pid, loop.time() - t0, "模型输出不合格式")
+                    raise RuntimeError("模型输出不合格式")
                 if i:
                     self.log.info(f"kaju: {chain[0]} 没答上来，换后备 {pid} 答了")
-                return getattr(resp, "completion_text", "") or ""
+                return result
             except Exception as e:  # noqa: BLE001
+                if tight and isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+                    elapsed = loop.time() - t0
+                    self._note_task_fail(pid, elapsed, f"任务超时 {elapsed:.1f}s", timeout_cancel=True)
                 last = e
                 if i + 1 < len(chain):
                     self.log.warning(f"kaju: 模型 {pid} 没答上来，换下一个 {type(e).__name__}: {str(e)[:80]}")

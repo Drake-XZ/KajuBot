@@ -222,6 +222,27 @@ expect("插件：存盘", os.path.exists(os.path.join(DATA, lm.PLUGIN_NAME, "boo
 chat_prompt_text = next(p for s, p in asked if s == X.CHAT_SYSTEM)
 expect("插件：聊天提示里有兄长称呼", "（兄长大人）" in chat_prompt_text, True)
 
+# 图片描述晚于聊天记录落盘，切批后也要能用前一批同一个人的图识别产品。
+cap_folder = os.path.join(os.path.dirname(life), "log_caps")
+os.makedirs(cap_folder, exist_ok=True)
+with open(os.path.join(cap_folder, day + ".jsonl"), "w", encoding="utf-8") as f:
+    f.write(json.dumps({"i": "business-img", "cap": "Codex 和 ChatGPT for Excel 共享使用额度"}, ensure_ascii=False) + "\n")
+chat = f"g{G}"
+tail = plugin._state["tail"].get(chat, [])
+plugin._state["tail"][chat] = [{**rows[3], "i": "business-img", "ts": now_dt.timestamp()}]
+
+
+async def read_captions(system, prompt):
+    expect("前一批截图按消息ID进学习提示", "[图片描述：Codex 和 ChatGPT for Excel 共享使用额度]" in prompt, True)
+    expect("本批原话仍在新消息", "business这么高级的" in prompt.split("【新消息】", 1)[1], True)
+    return '{"items": []}'
+
+
+plugin._ask = read_captions
+expect("带着前文截图学习", run(plugin._learn_chat(chat, [{**rows[3], "x": "business这么高级的", "ts": now_dt.timestamp()}], now_dt.timestamp())), (0, True))
+plugin._state["tail"][chat] = tail
+plugin._ask = fake_ask
+
 # 11-19：说她弄错了，要指得出是哪条别人的消息纠正的
 fb = [{"u": "self", "x": "GTA6明天11月19日发售呢"}, {"u": OWNER, "x": "可以先看人直播玩"}]
 fixes = plugin._checked_fixes([{"name": "GTA6", "fix": "2026年11月19日发售", "fix_by": 0},
@@ -970,6 +991,13 @@ hj, fy = jd["groups"][G]
 expect("叫法：有人解释过就确定，没解释的先算猜的", (hj["sure"], fy["sure"]), (True, False))
 st = JG.add(jd, G, [{"叫法": "大肥鱼", "意思": "DeepSeek 模型"}], {}, ["大肥鱼", "大肥鱼又挂了"], time.time(), "2026-11-20")
 expect("叫法：出现够 3 次就确定", (st["more"], fy["sure"], fy["uses"]), (1, True, 3))
+st = JG.add(jd, G, [
+    {"叫法": "哈吉米", "别的写法": ["哈鸡米"], "意思": "谷歌的 Gemini 模型", "证据": "L2", "猜的": False},
+    {"叫法": "日元", "意思": "日本货币", "证据": "L2", "猜的": True},
+], jl, ["哈吉米好用", "720日元"], time.time(), "2026-12-04")
+expect("叫法：别名撞上就合并、猜的哪怕带了证据行也不算确定",
+       (st["more"], st["new"], next(x["sure"] for x in jd["groups"][G] if x["term"] == "日元")),
+       (1, 1, False))
 expect("叫法：这句话里出现了就认出来（别的写法也认）", [e["term"] for e in JG.lookup(jd, G, "哈基米和大肥鱼哪个好")], ["哈鸡米", "大肥鱼"])
 expect("叫法：别的群不认", JG.lookup(jd, "123", "哈鸡米"), [])
 expect("叫法：交给大脑的那段", JG.note([hj]).endswith("- 哈鸡米：谷歌的 Gemini 模型"), True)

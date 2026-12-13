@@ -19,8 +19,10 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE / "stubs"), str(HERE.parent / "plugins"), str(HERE.parent)]
@@ -29,8 +31,11 @@ os.environ["STUB_DATA"] = tempfile.mkdtemp()
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
 from astrbot.api.provider import LLMResponse  # noqa: E402
 from astrbot.api.star import Context  # noqa: E402
-from kaju_core.voice import brain, replyer  # noqa: E402
+from kaju_core.voice import brain, replyer, rewrite  # noqa: E402
+from kaju_core.senses import omni  # noqa: E402
+from kaju_life.main import KajuLife, LifeMind  # noqa: E402
 from kaju_style.main import KajuStyle  # noqa: E402
+from smart_chime_in.main import SmartChimeIn  # noqa: E402
 
 PLAN = {"回不回": "回", "局面": "兄长大人做完事了，想让她陪着聊点轻松的", "要接住的": "他让她陪着聊轻松的",
         "要表达的": ["答应：陪他聊轻松的", "反问：想聊什么"], "背景": [], "情绪": "开心"}
@@ -42,6 +47,15 @@ DRAFT_PLAN = json.dumps({"局面": "她刚刷到一个视频，想分享给兄�
 
 
 class Pure(unittest.TestCase):
+    def test_relative_year_and_date_context(self):
+        today = date(2026, 12, 6)
+        ref = "2026年11月有消息"
+        self.assertIn("2025年11月", rewrite.relative_date_error(ref, "去年十一月有消息", today))
+        self.assertFalse(rewrite.relative_date_error(ref, "今年11月有消息", today))
+        self.assertFalse(rewrite.relative_date_error(ref, "去年11月有消息", date(2027, 1, 1)))
+        self.assertIn("2026-12-06", rewrite.guard_prompt("", ref, "去年11月", today=today))
+        self.assertIn("北京时间", replyer.user_prompt("群聊", "学长", [], PLAN))
+
     def test_sane(self):
         loop = "佳树刚才刷到一个搞笑动画，" * 5
         self.assertTrue(replyer.loops(loop))
@@ -75,6 +89,111 @@ class Pure(unittest.TestCase):
 
 
 class Flow(unittest.IsolatedAsyncioTestCase):
+    async def test_group_history_records_only_after_send(self):
+        life = KajuLife.__new__(KajuLife)
+        ev = AstrMessageEvent(text="在吗", group="222222222")
+        resp = LLMResponse("佳树在呢")
+        with patch.object(LifeMind, "log_reply", new_callable=AsyncMock) as log:
+            await life.log_reply(ev, resp)
+            log.assert_not_awaited()
+            await life.log_group_reply(ev)
+            await life.log_group_reply(ev)
+            log.assert_awaited_once_with(life, ev, resp)
+
+    async def test_replyer_uses_style_example_when_no_semantic_match(self):
+        chosen = {"fmt": "openai", "name": "test-relay"}
+        with (patch.object(replyer, "load_bank", return_value=[]),
+              patch.object(replyer, "keys_for", return_value=[]),
+              patch.object(omni, "plan", return_value=[(chosen, None)]) as route,
+              patch.object(omni, "_note") as health_note,
+              patch.object(omni, "_openai_chat", return_value="佳树在听呢") as call):
+            text, info = await replyer.reply("群聊", "555学长", [], PLAN, {}, how="插话")
+        self.assertEqual(text, "佳树在听呢")
+        self.assertIn("王家状学长辛苦啦", info["examples"][0])
+        self.assertNotIn("。", info["examples"][0])
+        self.assertIn(info["examples"][0], call.call_args.args[1][0]["content"])
+        self.assertIn("当前发言人：555学长", call.call_args.args[1][1]["content"])
+        route.assert_called_once_with("replyer", [])
+        self.assertEqual(health_note.call_args.kwargs["task"], "replyer")
+
+    async def test_expired_chime_and_other_senders_wake(self):
+        plugin = SmartChimeIn(Context(), {"chime_max_age_seconds": 75})
+        ev = AstrMessageEvent(text="真的炸了", sender="42", group="222222222")
+        st = plugin._groups[ev.unified_msg_origin]
+        now = time.time()
+        self.assertTrue(plugin._chime_obsolete(st, now - 240))
+        self.assertFalse(plugin._chime_obsolete(st, now - 5))
+        ev.set_extra("_chime_in", True)
+        ev.set_extra("_chime_obsolete", lambda: plugin._chime_obsolete(st, now - 5))
+        st.last_spoke = now - 3
+        st.chime_times.append(st.last_spoke)
+        plugin._arm_undo(ev, st)
+        wake = AstrMessageEvent(text="佳树在吗", sender="43", group="222222222")
+        wake.is_at_or_wake_command = True
+        await plugin.note_arrival(wake)
+        resp = LLMResponse("今晚辛苦一点，肯定来得及")
+        await plugin.yield_to_newer_wake(ev, resp)
+        self.assertEqual(resp.completion_text, "")
+        self.assertFalse(st.chime_times)
+
+    async def test_queued_reply_is_seen_by_guard_without_replacing_current_message(self):
+        style = self.make(writes=["今晚辛苦一点，明天肯定可以讲完的"])
+        old_reply = "学长明天还要汇报，辛苦啦，佳树相信学长来得及的"
+        style.body.find = lambda name: SimpleNamespace(diary=SimpleNamespace(recent=lambda *_: [
+            {"u": "42", "i": "msg", "x": "真的炸了"},
+            {"u": "self", "x": old_reply},
+            {"u": "42", "i": "other", "x": "真的炸了"},
+        ])) if name == "log_own" else None
+        ev = AstrMessageEvent(text="真的炸了", group="222222222")
+        ev.set_extra("_kaju_log_ref", ("2026-12-06", "msg"))
+        ev.set_extra("_ks_rw_ctx", ["555学长：真的炸了"])
+        ev.set_extra("_ks_rw_title", "555学长")
+        ev.set_extra("_ks_brain", True)
+        ev.set_extra("_chime_in", True)
+
+        async def guard(said, draft, new, title, ctx):
+            self.assertEqual(said, "真的炸了")
+            self.assertIn(f"佳树：{old_reply}", ctx)
+            return rewrite.guard_bad('{"bad": false, "repeat": true}')[0], "重复了", True
+
+        style._guard = guard
+        resp = LLMResponse(PLAN_JSON)
+        await style.rewrite_reply(ev, resp)
+        self.assertEqual(resp.completion_text, "")
+
+    async def test_new_wake_during_emoji_suppresses_chime(self):
+        style = self.make(writes=["先缓一缓吧"])
+        ev = AstrMessageEvent(text="真的炸了", group="222222222")
+        ev.set_extra("_ks_brain", True)
+        expired = False
+        restored = False
+        ev.set_extra("_chime_obsolete", lambda: expired)
+
+        async def emoji(*args):
+            nonlocal expired
+            expired = True
+
+        async def restore():
+            nonlocal restored
+            restored = True
+
+        style._pick_emoji = emoji
+        ev.set_extra("_chime_restore", restore)
+        resp = LLMResponse(PLAN_JSON)
+        await style.rewrite_reply(ev, resp)
+        self.assertTrue(restored)
+        self.assertEqual(resp.completion_text, "")
+
+    async def test_guard_timeout_does_not_send_unchecked_group_reply(self):
+        style = self.make(writes=["已经被证明了"], cfg={"guard_fail": "send_writer"})
+
+        async def timeout(*args):
+            raise TimeoutError
+
+        style._guard = timeout
+        _, out = await self.reply(style, PLAN_JSON, group=True)
+        self.assertEqual(out, "")
+
     def make(self, cfg=None, writes=None, gen=None, guard_bad=False):
         style = KajuStyle(Context(), {"rewrite": {"enable": True, "action_judge": False, "replan": False, **(cfg or {})}})
         self.writes, self.plans, self.gens = list(writes or []), [], []
