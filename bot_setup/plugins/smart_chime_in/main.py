@@ -184,6 +184,7 @@ class GroupState:
     recent: deque = field(default_factory=lambda: deque(maxlen=80))  # 最近的群消息（打分看最近几分钟）
     pending: int = 0  # 上次做决定之后新来的消息数
     last_spoke: float = 0.0
+    refund: asyncio.Event | None = None  # 当前预占的冷却被撤回时，唤醒等着打分的下一波
     last_wake: float = 0.0
     chime_times: deque = field(default_factory=lambda: deque(maxlen=50))
     partners: dict = field(default_factory=dict)  # 她刚回过的人：QQ -> 最后一次对 TA 说话的时间
@@ -208,7 +209,7 @@ def _plain_text(event: AstrMessageEvent) -> str:
     return "".join(c.text for c in event.get_messages() if isinstance(c, Plain)).strip()
 
 
-@register(PLUGIN_NAME, "dsh", "聪明插话：等一波聊完再按内容决定要不要插话，插不上话就不说", "1.14.0")
+@register(PLUGIN_NAME, "dsh", "聪明插话：等一波聊完再按内容决定要不要插话，插不上话就不说", "1.16.0")
 class SmartChimeIn(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
@@ -749,8 +750,21 @@ class SmartChimeIn(Star):
                 logger.info(f"smart_chime_in: 不插话（冷却中，还剩 {left:.0f}s），{len(burst)} 条，话头: {head}")
                 return
             logger.info(f"smart_chime_in: 冷却中（还剩 {left:.0f}s），冷却完再看一眼，话头: {head}")
-            spoke = st.last_spoke
-            await asyncio.sleep(left + 0.5)
+            spoke, refund = st.last_spoke, st.refund
+            if refund is not None:
+                try:
+                    await asyncio.wait_for(refund.wait(), timeout=left)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(left)
+            await asyncio.sleep(0.5)  # 等上一轮退出 AstrBot 的活跃任务表
+            if refund is not None and refund.is_set() and st.last_spoke < spoke:
+                # 撤回可能恢复到更早的一次真实发言，仍要遵守那次冷却。
+                spoke = st.last_spoke
+                remaining = cooldown - (time.time() - spoke)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
             if st.seq != my_seq or st.last_spoke != spoke:
                 logger.info(f"smart_chime_in: 冷却完不用再看（{'又有新消息' if st.seq != my_seq else '她又说过话了'}），话头: {head}")
                 return
@@ -971,6 +985,7 @@ class SmartChimeIn(Star):
         """插话 / 接着聊先记了冷却；后面别的插件决定不发（kaju_style 大脑说"不用回"会停掉事件，
         drop_skip 就轮不到），就通过 _on_hush 叫回来退掉。
         （2026-11-23 群里 6 次大脑都说不回，每次照样冷却 60 秒、占每小时次数，冷却里的几波直接丢了）"""
+        st.refund = asyncio.Event()
         event.set_extra("_chime_set_spoke", st.last_spoke)
         hooks = list(event.get_extra("_on_hush") or [])
         hooks.append(lambda: self._undo_chime(event, "这次没有发言"))
@@ -993,6 +1008,9 @@ class SmartChimeIn(Star):
         st = self._groups[event.unified_msg_origin]
         if st.last_spoke == event.get_extra("_chime_set_spoke"):
             st.last_spoke = float(event.get_extra("_chime_prev_spoke") or 0.0)
+            if st.refund is not None:
+                st.refund.set()
+                st.refund = None
         if mode is True:
             stamp = event.get_extra("_chime_set_spoke")
             if stamp in st.chime_times:
@@ -1006,6 +1024,10 @@ class SmartChimeIn(Star):
         if not event.get_extra("_chime_in"):
             return
         text = (getattr(resp, "completion_text", "") or "").strip()
+        # 大脑返回的是指导，局面或背景里出现“换个话题”等不代表她要说这句话。
+        if event.get_extra("_ks_brain") and (getattr(resp, "tools_call_name", None) or
+                                             ("{" in text and "回不回" in text)):
+            return
         if text and "[SKIP]" not in text.upper() and text.upper() != "SKIP" and not DEFLECT.search(text):
             return
         # 她选择不说：不发送、不写历史，也不算进冷却
@@ -1057,6 +1079,7 @@ class SmartChimeIn(Star):
         if event.get_group_id():
             st = self._groups[event.unified_msg_origin]
             st.last_spoke = time.time()
+            st.refund = None
             st.reply_end = (time.time(), str(event.get_sender_id()))
             self._note_replan_covered(st, event)
             sender = str(event.get_sender_id())
@@ -1064,5 +1087,7 @@ class SmartChimeIn(Star):
             # （2026-11-04 插了一句之后，对方接下来跟别人说的话全被当成在跟她说）；
             # 只有她插话时问了 TA 什么，TA 接下来的话才可能是在回她
             chimed = event.get_extra("_chime_in") is True
+            if chimed:
+                logger.info("smart_chime_in: 主动插话已发送")
             if sender and sender != str(event.get_self_id()) and (not chimed or event.get_extra("_chime_asked")):
                 st.partners[sender] = time.time()

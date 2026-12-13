@@ -2652,6 +2652,23 @@ async def cooldown_recheck_tests():
     expect("cooldown recheck: decides after cooldown", await run(p, msg("444444444", "说的就是你，去看看卡")),
            [("LLM", "说的就是你，去看看卡")])
     expect("cooldown recheck: waited", _time.time() - t0 >= 0.45, True)
+    # 上一轮预占冷却后没发，下一波不能当作“她又说过话了”丢掉。
+    p = plugin(cooldown_seconds=5.0)
+    prior = msg("444444444", "上一轮话题")
+    await run(p, prior)
+    next_msg = msg("444444444", "新来的问题")
+    waiting = asyncio.create_task(run(p, next_msg))
+    await asyncio.sleep(0.2)
+    p._undo_chime(prior)
+    expect("refund wakes waiting burst", await asyncio.wait_for(waiting, 2), [("LLM", "新来的问题")])
+    expect("only new attempt counts", len(p._groups[prior.unified_msg_origin].chime_times), 1)
+
+    next_msg.set_extra("_ks_brain", True)
+    await p.drop_skip(next_msg, LLMResponse(json.dumps({"回不回": "回", "局面": "有人提议换个话题"}, ensure_ascii=False)))
+    expect("deflection regex ignores planner JSON", next_msg.is_stopped(), False)
+    await p.drop_skip(next_msg, LLMResponse("[SKIP]"))
+    expect("explicit skip still stops", next_msg.is_stopped(), True)
+
     # 冷却期间又来了新消息 → 这条不再看（交给新的那条）
     p = plugin()
     st = p._groups[f"qq:GroupMessage:{G}"]

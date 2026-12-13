@@ -496,6 +496,33 @@ class Replan(unittest.IsolatedAsyncioTestCase):
         style._address_of = lambda qq, name: name + "学姐"
         return style
 
+    async def test_chime_checks_late_chat_once_and_fails_closed(self):
+        style = self.make([{"t": "17:24", "u": "2", "n": "李四", "x": "已经解决了"}], "{}")
+        ev = AstrMessageEvent(text="有人知道吗", group="222222222")
+        ev.set_extra("_ks_how", "插话")
+        ev.set_extra("_chime_in", True)
+        ev.set_extra("_ks_brain_req", SimpleNamespace(prompt="有人知道吗", system_prompt="", contexts=[]))
+        calls = []
+
+        async def generate(slot, prompt, system, timeout):
+            calls.append((slot, prompt))
+            if len(calls) == 1:
+                return '{"回不回":"不回","为什么":"问题已解决"}'
+            if len(calls) == 2:
+                raise TimeoutError()
+            return "{}"
+
+        style.body.generate_slot = generate
+        plan = await style._replan(ev, PLAN)
+        self.assertIs(plan, PLAN)
+        self.assertFalse(self.asked)
+        for _ in range(3):
+            checked = await style._action_judge(ev, plan, ["群友：有人知道吗"])
+            self.assertEqual(checked["回不回"], "不回")
+        self.assertEqual(calls[0][0], "fast")
+        self.assertIn("已经解决了", calls[0][1])
+        self.assertIn("有人知道吗", calls[0][1])
+
     async def test_replan_changes_plan_and_ctx(self):
         from kaju_core.voice import mind as m
         again = {"回不回": "不回", "局面": "哆啦a梦在跟模型说话，不是叫佳树"}
@@ -542,6 +569,9 @@ class Replan(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(part.text, "[哆啦a梦/17:24]:  太垃圾了")
         self.assertEqual(req.contexts[0]["content"], "[李四/16:37]:  gpt out")
         self.assertEqual(ev.get_extra("_ks_how"), "插话")
+        self.assertTrue(any(brain.CHIME_DECISION in p.text for p in req.extra_user_content_parts))
+        self.assertIn("公开", brain.judge_prompt("插话", [], ""))
+        self.assertNotIn(brain.CHIME_DECISION, brain.judge_prompt("接着聊", [], ""))
         self.assertIs(ev.get_extra("_ks_brain_req"), req)
         self.assertTrue(any(brain.JSON_REMINDER in getattr(p, "text", "") for p in req.extra_user_content_parts))
 

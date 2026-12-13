@@ -331,6 +331,8 @@ class StyleMind:
                             recent = [getattr(req, "prompt", None) or ""] + [str(getattr(p, "text", "") or "")[-1500:] for p in parts]
                             if brain.ai_talk(recent):
                                 parts.append(_temp(brain.AI_TALK_NOTE))
+                            if event.get_extra("_ks_how") == "插话":
+                                parts.append(_temp(brain.CHIME_DECISION))
                         # 对话历史里 assistant 都是佳树的自然口吻正文；在末尾补一句临时提醒，避免 Claude 顺着写正文不给 JSON
                         parts.append(_temp(brain.JSON_REMINDER))
             except Exception:  # noqa: BLE001
@@ -583,7 +585,8 @@ class StyleMind:
 
     async def _replan(self, event: Turn, plan: dict) -> dict:
         """想的时候群里又来了消息：带上新来的几条让大脑重想一遍（rewrite.replan，默认开；一轮只重想一次）。
-        重想用主模型（走模型挑选和后备）。重想失败时直接唤醒沿用原指导，主动插话撤掉。
+        主动插话已经有要说的内容时，让发言把关一起检查新消息，省去再跑一遍主模型。
+        其他情况重想用主模型。重想失败时直接唤醒沿用原指导，主动插话撤掉。
         重想了还把新来的几条接到回复器看的前文后面（不然它只看到这句为止）。"""
         cfg = self._sec("rewrite")
         if not cfg.get("replan", True) or not event.get_group_id():
@@ -597,8 +600,12 @@ class StyleMind:
         lines = [f"{r.get('t', '')} {title_of(str(r.get('u') or ''), str(r.get('n') or ''))}：{longctx._clean(longctx.marked(r, title_of, replyer.ME_LABEL))}".strip()
                  for r in new[-8:]]
         extra = "".join(getattr(p, "text", "") or "" for p in (getattr(req, "extra_user_content_parts", None) or []))
-        prompt = brain.replan_prompt((req.prompt or "") + extra, self._history_of(req), lines)
         chime = event.get_extra("_chime_in") is True
+        if (chime and plan.get("回不回") == "回" and event.get_extra("_ks_how") == "插话"
+                and cfg.get("action_judge", True)):
+            event.set_extra("_ks_chime_updates", lines)
+            return plan
+        prompt = brain.replan_prompt((req.prompt or "") + extra, self._history_of(req), lines)
         fallback = {**plan, "回不回": "不回", "局面": "群里来了新消息，插话重想没完成"} if chime else plan
         action = "撤掉插话" if chime else "用原来的指导"
         t0 = time.time()
@@ -631,7 +638,7 @@ class StyleMind:
     async def _action_judge(self, event: Turn, plan: dict, ctx: list[str]) -> dict:
         """没人叫她的群聊轮次（插话 / 接着聊），大脑说要回：快模型（“fast”那一格）看最后 6 条聊天和大脑的想法，
         再定一次回不回（rewrite.action_judge，默认开；照 MaiBot 的 planner_action_judge）。说“不回”就把指导改成不回；
-        出错 / 超时 / 认不出来照常回。被叫到的轮次不问。"""
+        有新消息需要核实时，出错 / 超时 / 认不出来就撤掉插话。被叫到的轮次不问。"""
         cfg = self._sec("rewrite")
         how = event.get_extra("_ks_how") or ""
         if not cfg.get("action_judge", True) or how not in ("插话", "接着聊"):
@@ -642,6 +649,10 @@ class StyleMind:
                 if line.startswith("佳树：") and not any(line[3:120] in other for other in chat):
                     chat.append(line)
             chat = chat[-6:]
+        updates = event.get_extra("_ks_chime_updates")
+        if updates:
+            chat.extend(["【想好后又来的群消息】", *updates,
+                         "【检查时效】如果已经换话题、问题已解决、事实变了或原想法不再适合，就判不回。"])
         t0 = time.time()
         try:
             out = await generate_slot(self.body, "fast", brain.judge_prompt(how, chat, replyer.plan_text(plan)), brain.JUDGE_SYSTEM,
@@ -649,10 +660,15 @@ class StyleMind:
                                       str(cfg.get("action_judge_provider_id", "") or "").strip(),
                                       validate=lambda s: bool(brain.parse_judge(s)[0]))
         except Exception as e:  # noqa: BLE001
-            self.log.info(f"kaju_style: 发之前把关没答上来（照常回） {type(e).__name__}: {str(e)[:60]}")
+            action = "撤掉插话" if updates else "照常回"
+            self.log.info(f"kaju_style: 发之前把关没答上来（{action}） {type(e).__name__}")
             self._rec.note("judge", {"error": type(e).__name__})
-            return plan
+            return {**plan, "回不回": "不回", "局面": "新消息未能核实"} if updates else plan
         verdict, why = brain.parse_judge(out)
+        if updates:
+            if not verdict:
+                verdict, why = "不回", "新消息把关结果无法解析"
+            self.log.info(f"kaju_style: 插话合并检查 {len(updates)} 条新消息，{time.time() - t0:.1f}s，{verdict}")
         self._rec.note("judge", {"verdict": verdict, "why": why, "secs": round(time.time() - t0, 1),
                                  "raw": None if verdict else (out or "")[:200]})
         if verdict == "不回":
@@ -1230,6 +1246,9 @@ class StyleMind:
             if plan is not None and kind != "群聊" and not plan.get("局面"):
                 plan = None  # 私聊一律回：只写了“不回”不算
             self._rec.note("brain", {"plan": plan, "raw": None if plan else draft[:500]})
+            if event.get_extra("_chime_in") is True:
+                verdict = plan["回不回"] if plan else "无有效指导"
+                self.log.info(f"kaju_style: 主动插话大脑初判 {verdict}")
             if plan is None:
                 self.log.info(f"kaju_style: 大脑没给出指导，拿同一份材料再问一遍 {draft[:60]!r}")
                 brain_pid = event.get_extra("_kaju_brain_pid") if hasattr(event, "get_extra") else ""
@@ -1251,6 +1270,10 @@ class StyleMind:
                 return
             if plan is not None and kind == "群聊" and plan.get("回不回") != "不回":  # 没人叫她的轮次：发之前单独把一下关
                 plan = await self._action_judge(event, plan, [*ctx, *queued_ctx])
+                if plan.get("回不回") == "回" and (updates := event.get_extra("_ks_chime_updates")):
+                    ctx = [*ctx, *updates]
+                    if rich := _REPLYER_CTX.get():
+                        _REPLYER_CTX.set([*rich, *updates])
         elif not draft.strip() or "[SKIP" in draft.upper():
             if strict:  # 这一轮没换成大脑、主模型自己说了不回
                 self._hush(event, resp)
@@ -1285,7 +1308,7 @@ class StyleMind:
         event.set_extra("_ks_plan", plan)  # follow_through 看“答应：…”有没有真做（11-19：答应“去查 Hoody”却没调工具）
         if kind == "群聊" and plan.get("回不回") == "不回":
             if event.get_extra("_chime_in") is True or str(cfg.get("planner_skip", "log")) == "group":
-                self.log.info(f"kaju_style: 大脑说群里这句不用回，这次不说 {plan.get('局面', '')[:40]!r}")
+                self.log.info(f"kaju_style: 群聊最终不回 {plan.get('局面', '')[:40]!r}")
                 event.set_extra("kaju_style_rewritten", {"draft": draft, "new": ""})  # 历史里别留下 JSON
                 self._hush(event, resp)
                 return
