@@ -69,6 +69,16 @@ def prompt(cats: dict[str, str], text: str, ctx: list[str], mood: str, own: str 
     return system, user
 
 
+def valid(out: str) -> bool:
+    """判断模型有没有按 JSON 格式回答（用于识别中转站吞掉 system_prompt 输出散文的情况）。"""
+    m = re.search(r"\{.*\}", out or "", re.S)
+    try:
+        v = json.loads(m.group(0)) if m else None
+    except ValueError:
+        return False
+    return isinstance(v, dict) and "配" in v
+
+
 def parse(out: str, cats: dict[str, str]) -> str:
     m = re.search(r"\{.*\}", out or "", re.S)
     try:

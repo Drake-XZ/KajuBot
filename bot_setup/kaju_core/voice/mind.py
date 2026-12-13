@@ -32,7 +32,7 @@ import time
 import contextvars
 import zoneinfo
 from collections import defaultdict, deque
-from kaju_core.slots import slot_model  # noqa: E402  每项工作一格（11-18）
+from kaju_core.slots import generate_slot, slot_model  # noqa: E402
 from kaju_core import parts, paths  # noqa: E402
 from kaju_core.voice import asks, brain, concrete, emoji, longctx, replyer, rewrite, routine  # noqa: E402
 from kaju_core.voice.respond import build_note as respond_note  # noqa: E402
@@ -48,6 +48,7 @@ from kaju_core.voice.rebuttal import is_rebuttal, quoted_own  # noqa: E402
 _REPLYER_CTX: contextvars.ContextVar = contextvars.ContextVar("kaju_replyer_ctx", default=None)
 # 这一轮群聊怎么来的（brain.how_came："插话" / "接着聊" / ""），给回复器（11-18 晚）
 _HOW: contextvars.ContextVar = contextvars.ContextVar("kaju_how", default="")
+_SAID: contextvars.ContextVar = contextvars.ContextVar("kaju_said", default="")
 
 PLUGIN_NAME = "astrbot_plugin_kaju_style"
 AT_KEY = "_ks_at"  # 这条开头要 @ 的人 [{qq, name}]（_note_at 放、add_at 加进消息；kaju_life 记进聊天记录）
@@ -308,16 +309,30 @@ class StyleMind:
             sp = brain.slim(sp)  # 跟大脑规则重复的“说到做到”几条去掉（11-20）
             req.system_prompt = brain.swap_persona(sp, bool(rcfg.get("brain_character", False)), meme=not separate,
                                                    meme_cats=meme_cats)
+            req.system_prompt += "\n\n" + rewrite.date_context() + " 历史消息的相对时间以消息发出当日为准；指导里的事件日期尽量保留绝对年月。"
+            if event.get_group_id():
+                if queued := self._queued_replies(event):
+                    recent = "\n".join(f"{r.get('t', '')} 佳树：{longctx._clean(r['x'])}" for r in queued)
+                    req.system_prompt += "\n\n排队期间佳树已经发过的话（继续看触发消息，别重复发同一个意思）：\n" + recent
             try:  # 群里在聊 AI：这一轮最后提醒一句“说的不是她”（11-20，长规则老被盖过）；出错不影响换大脑
                 parts = getattr(req, "extra_user_content_parts", None)
                 for p in parts or []:  # Memorix 那段的固定规则和技术信息大脑用不上（11-20 精简）
                     if isinstance(getattr(p, "text", None), str):
                         p.text = brain.slim_memorix(p.text)
-                if parts and event.get_group_id():
-                    recent = [req.prompt or ""] + [str(getattr(p, "text", "") or "")[-1500:] for p in parts]
+                if parts:
                     tp = next((type(p) for p in parts if isinstance(getattr(p, "text", None), str)), None)
-                    if tp is not None and brain.ai_talk(recent):
-                        parts.append(tp(text=brain.AI_TALK_NOTE))
+                    if tp is not None:
+                        def _temp(text: str):
+                            item = tp(text=text)
+                            if hasattr(item, "mark_as_temp"):
+                                item.mark_as_temp()
+                            return item
+                        if event.get_group_id():
+                            recent = [getattr(req, "prompt", None) or ""] + [str(getattr(p, "text", "") or "")[-1500:] for p in parts]
+                            if brain.ai_talk(recent):
+                                parts.append(_temp(brain.AI_TALK_NOTE))
+                        # 对话历史里 assistant 都是佳树的自然口吻正文；在末尾补一句临时提醒，避免 Claude 顺着写正文不给 JSON
+                        parts.append(_temp(brain.JSON_REMINDER))
             except Exception:  # noqa: BLE001
                 pass
             event.set_extra("_ks_brain", True)
@@ -427,8 +442,11 @@ class StyleMind:
             x = x.strip()
             return bool(x) and (x == now or x in now or (len(now) >= 6 and now[:30] in x))
 
-        end = next((i for i in range(len(recs) - 1, -1, -1)
-                    if str(recs[i].get("u")) == sender and same(str(recs[i].get("x") or ""))), None)
+        ref = event.get_extra("_kaju_log_ref") if hasattr(event, "get_extra") else None
+        end = next((i for i, r in enumerate(recs) if ref and r.get("i") == ref[1]), None)
+        if end is None:
+            end = next((i for i in range(len(recs) - 1, -1, -1)
+                        if str(recs[i].get("u")) == sender and same(str(recs[i].get("x") or ""))), None)
         if end is not None:
             # 连发合并（kaju_basics burst）：这一轮的话是他连着发的几条拼起来的，前面那几条也已经在这句里了，
             # 往回退到这一串的第一条，不然长前文里一条条出现一遍、最后一行又整串出现一遍（11-17 16:33 线上看到的）
@@ -489,6 +507,31 @@ class StyleMind:
             out.append(f"{who}：{x}")
         return out
 
+    def _queued_replies(self, event: Turn) -> list[dict]:
+        gid = event.get_group_id()
+        if not gid:
+            return []
+        diary = getattr(self.body.find("log_own"), "diary", None)
+        if not hasattr(diary, "recent"):
+            return []
+        rows = diary.recent(f"g{gid}", 70)
+        end, hit = self._ctx_end(rows, event)
+        if hit is None:
+            return []
+        return [r for r in rows[end + 1:] if r.get("u") == "self" and r.get("x") and not r["x"].startswith("[表情包")][-3:]
+
+    @staticmethod
+    def _own_ctx_line(row: dict) -> str:
+        return f"佳树：{row['x']}".replace("\n", " / ")
+
+    @staticmethod
+    def _optional_reply_expired(event: Turn) -> bool:
+        obsolete = event.get_extra("_chime_obsolete")
+        if obsolete and obsolete():
+            event.set_extra("_ks_chime_expired", True)
+            return True
+        return False
+
     def _clock_shift(self) -> int:
         """北京时间（self._tz）比本机时钟快多少秒（本机快 3 小时就是 -10800）。"""
         now = dt.datetime.now(dt.timezone.utc)
@@ -540,7 +583,7 @@ class StyleMind:
 
     async def _replan(self, event: Turn, plan: dict) -> dict:
         """想的时候群里又来了消息：带上新来的几条让大脑重想一遍（rewrite.replan，默认开；一轮只重想一次）。
-        照 MaiBot 的 planner_replan。重想用主模型（走模型挑选和后备），没答上来 / 解析不了就用原来的指导。
+        重想用主模型（走模型挑选和后备）。重想失败时直接唤醒沿用原指导，主动插话撤掉。
         重想了还把新来的几条接到回复器看的前文后面（不然它只看到这句为止）。"""
         cfg = self._sec("rewrite")
         if not cfg.get("replan", True) or not event.get_group_id():
@@ -555,21 +598,24 @@ class StyleMind:
                  for r in new[-8:]]
         extra = "".join(getattr(p, "text", "") or "" for p in (getattr(req, "extra_user_content_parts", None) or []))
         prompt = brain.replan_prompt((req.prompt or "") + extra, self._history_of(req), lines)
+        chime = event.get_extra("_chime_in") is True
+        fallback = {**plan, "回不回": "不回", "局面": "群里来了新消息，插话重想没完成"} if chime else plan
+        action = "撤掉插话" if chime else "用原来的指导"
         t0 = time.time()
         try:
             pid = await self.body.model_id()
             raw = await self.body.generate(pid, prompt, req.system_prompt or "",
                                            timeout=float(cfg.get("replan_timeout", 45) or 45))
         except Exception as e:  # noqa: BLE001
-            self.log.info(f"kaju_style: 又来了 {len(new)} 条，重想没答上来（用原来的） {type(e).__name__}: {str(e)[:60]}")
+            self.log.info(f"kaju_style: 又来了 {len(new)} 条，重想没答上来（{action}） {type(e).__name__}: {str(e)[:60]}")
             self._rec.note("replan", {"new": lines, "error": type(e).__name__})
-            return plan
+            return fallback
         again = brain.parse(raw)
         self._rec.note("replan", {"new": lines, "plan": again, "raw": None if again else (raw or "")[:300],
                                   "secs": round(time.time() - t0, 1)})
         if again is None:
-            self.log.info(f"kaju_style: 又来了 {len(new)} 条，重想的解析不了（用原来的） {(raw or '')[:60]!r}")
-            return plan
+            self.log.info(f"kaju_style: 又来了 {len(new)} 条，重想的解析不了（{action}） {(raw or '')[:60]!r}")
+            return fallback
         self.log.info(f"kaju_style: 想的时候又来了 {len(new)} 条，重想了一遍（{time.time() - t0:.0f}s）"
                       f"{again.get('回不回', '')} {again.get('局面', '')[:40]!r}")
         short = [f"{title_of(str(r.get('u') or ''), str(r.get('n') or ''))}：{longctx._clean(longctx.marked(r, title_of, replyer.ME_LABEL))}" for r in new[-8:]]
@@ -591,13 +637,17 @@ class StyleMind:
         if not cfg.get("action_judge", True) or how not in ("插话", "接着聊"):
             return plan
         chat = list(_REPLYER_CTX.get() or ctx or [])[-6:]
+        if _REPLYER_CTX.get():
+            for line in ctx[-3:]:
+                if line.startswith("佳树：") and not any(line[3:120] in other for other in chat):
+                    chat.append(line)
+            chat = chat[-6:]
         t0 = time.time()
         try:
-            pid = await slot_model(self.body, "fast", str(cfg.get("action_judge_provider_id", "") or "").strip())
-            if not pid:
-                return plan
-            out = await self.body.generate(pid, brain.judge_prompt(how, chat, replyer.plan_text(plan)), brain.JUDGE_SYSTEM,
-                                           timeout=float(cfg.get("action_judge_timeout", 25) or 25))
+            out = await generate_slot(self.body, "fast", brain.judge_prompt(how, chat, replyer.plan_text(plan)), brain.JUDGE_SYSTEM,
+                                      float(cfg.get("action_judge_timeout", 16) or 16),
+                                      str(cfg.get("action_judge_provider_id", "") or "").strip(),
+                                      validate=lambda s: bool(brain.parse_judge(s)[0]))
         except Exception as e:  # noqa: BLE001
             self.log.info(f"kaju_style: 发之前把关没答上来（照常回） {type(e).__name__}: {str(e)[:60]}")
             self._rec.note("judge", {"error": type(e).__name__})
@@ -746,7 +796,7 @@ class StyleMind:
             plan = {**plan, "底色": tone} if tone else plan
         rctx = _REPLYER_CTX.get()  # 回复器自己那份（群聊 50 行 / 私聊 20 行）；没有就用短的那份、只看最后 10 行
         new, info = await replyer.reply(kind or "私聊", title, list(rctx or ctx or []), plan, cfg,
-                                        said=(ctx or [""])[-1] if ctx else "", log=self.log,
+                                        said=_SAID.get() or ((ctx or [""])[-1] if ctx else ""), log=self.log,
                                         ctx_lines=0 if rctx else 10, how=_HOW.get())
         info["底色"] = plan.get("底色", "")
         info["前文行数"] = len(rctx or (ctx or [])[-10:])
@@ -782,17 +832,16 @@ class StyleMind:
             return  # 这一轮 meme_manager 掷骰没中：本来就不配图，也不用问模型
         try:
             system, user = emoji.prompt(cats, text, list(_REPLYER_CTX.get() or ctx or []), plan.get("情绪", ""), emoji.own_note(block))
-            pid = await slot_model(self.body, "emoji", str(cfg.get("emoji_provider_id", "") or "").strip())
-            if not pid:
-                return
             t0 = time.time()
-            out = await self.body.generate(pid, user, system, timeout=float(cfg.get("emoji_timeout", 10) or 10))
+            model = str(cfg.get("emoji_provider_id", "") or "").strip()
+            out = await generate_slot(self.body, "emoji", user, system, float(cfg.get("emoji_timeout", 18) or 18), model,
+                                      validate=emoji.valid)
             key = emoji.parse(out, cats)
-            self._rec.note("emoji", {"model": pid, "secs": round(time.time() - t0, 1), "pick": key, "raw": (out or "")[:120]})
+            self._rec.note("emoji", {"model": model or "emoji", "secs": round(time.time() - t0, 1), "pick": key, "raw": (out or "")[:120]})
             if key:
                 event.set_extra("found_emotions", [key])
                 event.set_extra("_ks_meme_label", emoji.label(cats, key))
-                self.log.info(f"kaju_style: 表情包挑了 {key}（{pid}，{time.time() - t0:.1f}s）")
+                self.log.info(f"kaju_style: 表情包挑了 {key}（{model or 'emoji'}，{time.time() - t0:.1f}s）")
         except Exception as e:  # noqa: BLE001
             self.log.info(f"kaju_style: 挑表情包没成（这次不配图） {type(e).__name__}: {e}")
 
@@ -931,30 +980,32 @@ class StyleMind:
 
     async def _guard(self, said: str, draft: str, new: str, title: str = "", ctx=None) -> tuple[bool, str, bool]:
         """(bad?, why, opener ok?)"""
-        cfg = self._sec("rewrite")
-        # 核对是机械活：可以指向一个关了思考的提供方（2026-11-07 A/B：快一倍多，埋的错 25/25 照样抓到）
-        pid = await self.body.model_id(str(cfg.get("guard_provider_id", "") or "").strip())
-        if not pid:
-            return True, "没有核对用的模型", True
-        out = await self._ask_checker(pid, rewrite.guard_prompt(said, draft, new, title, ctx), rewrite.GUARD)
+        if why := rewrite.relative_date_error(draft, new):
+            return True, why, True
+        out = await self._ask_checker(rewrite.guard_prompt(said, draft, new, title, ctx), rewrite.GUARD,
+                                      validate=lambda s: rewrite.guard_bad(s)[1] != "核对结果读不懂")
         return (*rewrite.guard_bad(out), rewrite.guard_opener_ok(out))
 
-    async def _ask_checker(self, pid: str, prompt: str, system: str) -> str:
+    async def _ask_checker(self, prompt: str, system: str, *, validate=None) -> str:
         """问核对用的模型（pid）：它慢 / 出错就把剩下的时间给 guard_backup_provider_id。核对和改错（_repair）共用。"""
         cfg = self._sec("rewrite")
-        total = float(cfg.get("guard_timeout", 8))
+        total = float(cfg.get("guard_timeout", 24))
+        model = str(cfg.get("guard_provider_id", "") or "").strip()
+        if not model:
+            return await generate_slot(self.body, "guard", prompt, system, total, validate=validate)
+        pid = await self.body.model_id(model)
         # 后备（2026-11-13）：核对先问 aigocode gemini-3.8-flash（抓“佳树吃过午饭了”这种编的事比 hardysapi 的 3-flash 准），
         # 它慢 / 出错就把剩下的时间给 guard_backup_provider_id（hardysapi）。后备没填 = 只问一个。
         backup = str(cfg.get("guard_backup_provider_id", "") or "").strip()
         backup = await self.body.model_id(backup) if backup else ""
         if backup and backup != pid:
-            t0 = time.time()
-            first = max(8.0, total * float(cfg.get("guard_first_share", 0.5) or 0.5))
+            t0 = time.monotonic()
+            first = min(total * 0.9, max(2.0, total * float(cfg.get("guard_first_share", 0.5) or 0.5)))
             try:
                 return await asyncio.wait_for(self.body.generate(pid, prompt, system, timeout=first), timeout=first)
             except Exception as e:  # noqa: BLE001
-                left = total - (time.time() - t0)
-                if left < 3:
+                left = total - (time.monotonic() - t0)
+                if left <= 0:
                     raise
                 self.log.info(f"kaju_style: 核对 {pid} 没答上来，换 {backup} {type(e).__name__}: {str(e)[:60]}")
                 pid, total = backup, left
@@ -963,10 +1014,10 @@ class StyleMind:
     async def _repair(self, said: str, draft: str, new: str, why: str, title: str = "") -> str:
         """核对几遍都没过：让核对用的模型只改核对说的那一处（“帮他”→“帮她”），别的字不动。改不了 / 改多了 → ''。
         2026-11-15 兄长：一直被拦也得回一句，不能一直不说话（03:46 写手四遍里后两遍只错了一个“她”字）。"""
-        pid = await self.body.model_id(str(self._sec("rewrite").get("guard_provider_id", "") or "").strip())
-        if not pid or not new.strip():
+        if not new.strip():
             return ""
-        out = (await self._ask_checker(pid, rewrite.repair_prompt(said, draft, new, why, title), rewrite.REPAIR) or "").strip()
+        prompt = rewrite.date_context() + "\n\n" + rewrite.repair_prompt(said, draft, new, why, title)
+        out = (await self._ask_checker(prompt, rewrite.REPAIR) or "").strip()
         out = rewrite.clean_output(out)
         if not out or "无法修改" in out or out.strip() == new.strip() or not rewrite.small_edit(new, out):
             self.log.info(f"kaju_style: 改错没改成 {out[:40]!r}")
@@ -974,11 +1025,11 @@ class StyleMind:
         return out
 
     async def _after_all_rejected(self, event: Turn, ctx: list[str], draft: str, flagged: tuple, why: str,
-                                  title: str, kind: str, tries: int, mode: str):
+                                  title: str, kind: str, tries: int, mode: str, *, can_repair: bool = True):
         """核对 tries 遍都没过：先改错（只改那一处，再核对一次）；mode=busy 时还不行就说一句在忙。返回要发的那一遍或 None。"""
         new, _, attempt, t1 = flagged
         said = event.message_str or ""
-        if self._sec("rewrite").get("guard_repair", True):
+        if can_repair and self._sec("rewrite").get("guard_repair", True):
             try:
                 fixed = await self._repair(said, draft, new, why, title)
                 if fixed:
@@ -1047,14 +1098,15 @@ class StyleMind:
                     if not (new and (strict or new.strip() != text) and
                             (cfg.get("guard", True) or not rewrite.needs_title_guard(new, title, kind))):
                         continue
+                    if rewrite.relative_date_error(text, new):
+                        continue
                     ok = True
                     if cfg.get("guard", True):
                         try:
                             res = await self._guard(said, text, new, title, list(ctx or []))
-                        except Exception as e:  # noqa: BLE001
-                            if not strict:
-                                raise
-                            res = (False, f"核对出错 {type(e).__name__}", True)  # 核对坏了：写手的话照发
+                        except Exception:  # noqa: BLE001
+                            last = ""
+                            raise
                         ok = not res[0]
                         if ok and rewrite.added_opener(new, text) and len(res) > 2 and not res[2]:
                             new = rewrite.strip_opener(new)
@@ -1108,9 +1160,18 @@ class StyleMind:
     async def rewrite_reply(self, event: Turn, resp: Answer):
         """外面这层只负责记录（records.py）：重说本身在 _rewrite_reply。"""
         rec = self._rec.begin("reply", event, resp)
+        replyer_ctx = _REPLYER_CTX.set(None)
+        how = _HOW.set("")
+        said = _SAID.set("")
         try:
             await self._rewrite_reply(event, resp)
         finally:
+            _REPLYER_CTX.reset(replyer_ctx)
+            _HOW.reset(how)
+            _SAID.reset(said)
+            if event.get_extra("_ks_chime_expired") and (restore := event.get_extra("_chime_restore")):
+                await restore()
+                self.log.info("kaju_style: 插话已过时或有新的点名，这次不发")
             self._rec.end(rec, getattr(resp, "completion_text", "") or "",
                           used=event.get_extra("kaju_style_rewritten") is not None)
 
@@ -1135,6 +1196,17 @@ class StyleMind:
         event.set_extra("_ks_rw_done", True)
         _REPLYER_CTX.set(event.get_extra("_ks_rw_replyer") or None)  # 回复器看的前文（群聊 50 行、私聊 20 行）
         _HOW.set(event.get_extra("_ks_how") or "")
+        _SAID.set(ctx[-1])
+        if self._optional_reply_expired(event):
+            self._hush(event, resp)
+            return
+        queued_ctx = []
+        for row in self._queued_replies(event):
+            queued_ctx.append(self._own_ctx_line(row))
+            if (rich := _REPLYER_CTX.get()) and not any(
+                f"{replyer.ME_LABEL}：{longctx._clean(row['x'])}" in old for old in rich
+            ):
+                _REPLYER_CTX.set([*rich, f"{row.get('t', '')} {replyer.ME_LABEL}：{longctx._clean(row['x'])}"])
         cfg = self._sec("rewrite")
         # 已经回晚了（模型卡过、群里排着队）：写 + 核对还要 3~4 秒，先把话发出去（只发回复器的话时不跳过）
         try:
@@ -1160,14 +1232,25 @@ class StyleMind:
             self._rec.note("brain", {"plan": plan, "raw": None if plan else draft[:500]})
             if plan is None:
                 self.log.info(f"kaju_style: 大脑没给出指导，拿同一份材料再问一遍 {draft[:60]!r}")
+                brain_pid = event.get_extra("_kaju_brain_pid") if hasattr(event, "get_extra") else ""
+                if brain_pid:
+                    try:
+                        note = self.body.find("note_task_result")
+                        if note is not None:
+                            note.note_task_result(str(brain_pid), False, 0.0, "大脑未输出JSON", big=True)
+                    except Exception:  # noqa: BLE001
+                        pass
                 plan = await self._rethink(event, draft)
             elif kind == "群聊":  # 想的时候群里又来了：重想一遍（11-18 晚）
                 plan = await self._replan(event, plan)
                 more = event.get_extra("_ks_replan_ctx")
                 if more:
                     ctx = list(ctx) + list(more)
+            if self._optional_reply_expired(event):
+                self._hush(event, resp)
+                return
             if plan is not None and kind == "群聊" and plan.get("回不回") != "不回":  # 没人叫她的轮次：发之前单独把一下关
-                plan = await self._action_judge(event, plan, ctx)
+                plan = await self._action_judge(event, plan, [*ctx, *queued_ctx])
         elif not draft.strip() or "[SKIP" in draft.upper():
             if strict:  # 这一轮没换成大脑、主模型自己说了不回
                 self._hush(event, resp)
@@ -1201,13 +1284,17 @@ class StyleMind:
                                                      *(plan.get("@") or [])]))[:2]}
         event.set_extra("_ks_plan", plan)  # follow_through 看“答应：…”有没有真做（11-19：答应“去查 Hoody”却没调工具）
         if kind == "群聊" and plan.get("回不回") == "不回":
-            if str(cfg.get("planner_skip", "log")) == "group":
+            if event.get_extra("_chime_in") is True or str(cfg.get("planner_skip", "log")) == "group":
                 self.log.info(f"kaju_style: 大脑说群里这句不用回，这次不说 {plan.get('局面', '')[:40]!r}")
                 event.set_extra("kaju_style_rewritten", {"draft": draft, "new": ""})  # 历史里别留下 JSON
                 self._hush(event, resp)
                 return
             self.log.info(f"kaju_style: 大脑说群里这句可以不回（只记，照样回） {plan.get('局面', '')[:40]!r}")
+        if self._optional_reply_expired(event):
+            self._hush(event, resp)
+            return
         draft = brain.reference(plan)  # 核对、改错拿“大脑定下的意思”当草稿比
+        ctx = [*ctx, *queued_ctx]
         t0 = time.time()
         try:
             new = await self._write(ctx, plan, kind, title, draft)
@@ -1229,6 +1316,9 @@ class StyleMind:
         flagged_why = ""  # 那一遍核对说的问题（改错用）
         fallback = "" if strict else "（发原话）"
         for attempt in range(tries):
+            if self._optional_reply_expired(event):
+                self._hush(event, resp)
+                return
             again = attempt + 1 < tries
             if attempt:
                 if late > 0 and arrived and time.time() - arrived > late:
@@ -1249,17 +1339,20 @@ class StyleMind:
                 self.log.info(f"kaju_style: 兄长称呼需要核对但核对未启用（发原话） {new[:40]!r}")
                 break
             t1 = time.time()
-            if cfg.get("guard", True):
+            date_error = rewrite.relative_date_error(draft, new)
+            if cfg.get("guard", True) or date_error:
                 errored = False
                 try:
-                    res = await self._guard(event.message_str or "", draft, new, title, ctx)
+                    latest = [self._own_ctx_line(r) for r in self._queued_replies(event)]
+                    check_ctx = [*ctx, *(line for line in latest if line not in ctx)]
+                    res = (True, date_error, True) if date_error else await self._guard(event.message_str or "", draft, new, title, check_ctx)
                 except Exception as e:  # noqa: BLE001
                     res, errored = (True, f"核对失败 {type(e).__name__}"), True
                 bad, what = res[0], res[1]
-                if bad and strict and errored:
-                    self.log.info(f"kaju_style: {what}，这一遍照发 {new[:40]!r}")
-                    bad = False
                 if bad:
+                    if event.get_extra("_chime_in") is True and "重复" in what:
+                        self._hush(event, resp)
+                        return
                     if strict:
                         flagged = (new, [], attempt, t1)
                         flagged_why = what
@@ -1285,18 +1378,27 @@ class StyleMind:
         done = done or held
         if not done and flagged:
             mode = self._guard_fail_mode()
-            if mode == "send_writer":
+            guard_failed = flagged_why.startswith("核对失败") or flagged_why == "核对结果读不懂"
+            repeated = "重复" in flagged_why
+            if mode == "send_writer" and not (rewrite.relative_date_error(draft, flagged[0]) or guard_failed or repeated):
                 done = flagged
                 self.log.info(f"kaju_style: 核对 {tries} 遍都没过，发最后一遍")
-            else:  # 11-13 兄长：核对拦下的（编了“兄长大人好帅”）不能照发
-                done = await self._after_all_rejected(event, ctx, draft, flagged, flagged_why, title, kind, tries, mode)
+            elif not repeated:
+                done = await self._after_all_rejected(event, ctx, draft, flagged, flagged_why, title, kind, tries, mode,
+                                                      can_repair=not guard_failed)
         if not done:
             if strict:
                 self.log.warning("kaju_style: 回复器这一轮一句也没写成（这次不说）")
                 self._hush(event, resp)
             return
         new, _, attempt, t1 = done
+        if self._optional_reply_expired(event):
+            self._hush(event, resp)
+            return
         await self._pick_emoji(event, new, plan, ctx)
+        if self._optional_reply_expired(event):
+            self._hush(event, resp)
+            return
         resp.completion_text = rewrite.with_tags(new, tags)
         ats = self._note_at(event, plan) if kind == "群聊" else []
         head = "".join(f"@{n} " for _, n in ats)  # 历史里也记上她 @ 了谁（下一轮大脑知道已经叫过了）

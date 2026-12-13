@@ -7,6 +7,9 @@
 
 import json
 import re
+from datetime import datetime, timedelta, timezone
+
+from kaju_core import people
 
 MEME_TAG = re.compile(r"&&[^&\n]*&&")
 REMIND = re.compile(r"<system_reminder>.*?</system_reminder>", re.S)
@@ -22,12 +25,45 @@ GUARD = """比较同一条聊天回复的草稿和改写。
 把"你"换成对方的称呼；顺着对方刚说的话应一句（对方说"假先别请"→"那佳树不请假了"，对方夸她的汤→"给兄长大人煮"）。这些都不算错。
 只判断改写有没有：
 - 说错事实或改变意思，包括把她的看法、建议、决定改成别的（比如"建议放开心类"变成"已经放进开心类"，"不服气"变成"认同"）
+- 以本轮日期换算「今年、去年、明年」等相对时间，检查和草稿的绝对日期是否一致。聊天里的说法要保留来源和不确定性，不能改成已证实的事实。
 - 加了草稿里没有的事实、经历、细节，或者她新答应要做的事
 - 删掉了回应对方必需的信息（对方问的答案、对方纠正的内容、对方要的建议、她答应要做的事）
 - 叫错人或把对象弄错（比如把某位学长叫成兄长大人；只是提到兄长大人不算）
+- 把兄长的别名当第三个人，或提到他时沿用群友的缩写作称呼。引用群友原话里的缩写不算。
 - 草稿里已经做完、查到了的事，改写却说成还要去做（草稿给了查到的结果，改写开头又说“这就去查”“马上去看”）
 - 编了她自己的经历：草稿里没有的“佳树试过 / 用过 / 去过 / 看过 / 以前做过 / 自己体会过”（11-20：草稿只说“这是通病”，改写加了“佳树也是之前自己试过才知道的”）
-只输出 JSON：{"bad": true/false, "what": "≤20字"}"""
+- 候选话只是在同一话题上重复佳树刚发过的安慰、建议或结论，换词也算重复。回复新增问题、对方要求澄清、或有新的实质内容时可以发。
+只输出 JSON：{"bad": true/false, "what": "≤20字", "repeat": true/false}。只是重复时，repeat 写 true。"""
+
+
+def date_context(today=None) -> str:
+    today = today or datetime.now(timezone(timedelta(hours=8))).date()
+    return f"当前日期（北京时间）：{today:%Y-%m-%d}。今年是{today.year}年，去年是{today.year - 1}年，明年是{today.year + 1}年。"
+
+
+_MONTHS = {s: n for n, s in enumerate("一 二 三 四 五 六 七 八 九 十 十一 十二".split(), 1)}
+_YEAR_MONTH = re.compile(r"(?<!\d)(?P<year>20\d{2})\s*年\s*(?P<month>1[0-2]|0?[1-9]|十[一二]?|[一二三四五六七八九])\s*月")
+_REL_MONTH = re.compile(r"(?P<year>前年|去年|今年|明年|后年)\s*(?:的\s*)?(?P<month>1[0-2]|0?[1-9]|十[一二]?|[一二三四五六七八九])\s*月")
+_YEAR_OFFSET = {"前年": -2, "去年": -1, "今年": 0, "明年": 1, "后年": 2}
+
+
+def relative_date_error(reference: str, text: str, today=None) -> str:
+    """同一月份在指导里只有一个绝对年份时，拦下能明确核错的相对年份。"""
+    today = today or datetime.now(timezone(timedelta(hours=8))).date()
+
+    def month(value: str) -> int:
+        return int(value) if value.isascii() else _MONTHS[value]
+
+    years: dict[int, set[int]] = {}
+    for m in _YEAR_MONTH.finditer(reference or ""):
+        years.setdefault(month(m["month"]), set()).add(int(m["year"]))
+    for m in _REL_MONTH.finditer(text or ""):
+        mon = month(m["month"])
+        known = years.get(mon, set())
+        spoken = today.year + _YEAR_OFFSET[m["year"]]
+        if len(known) == 1 and spoken not in known:
+            return f"{m[0]}是{spoken}年{mon}月，指导是{next(iter(known))}年{mon}月"
+    return ""
 
 
 def split_tags(text: str) -> tuple[str, list[str]]:
@@ -122,16 +158,18 @@ def small_edit(old: str, new: str, min_ratio: float = 0.7) -> bool:
     return difflib.SequenceMatcher(None, a, b).ratio() >= min_ratio
 
 
-def guard_prompt(said: str, draft: str, new: str, title: str = "", ctx: list[str] | None = None, known: str = "") -> str:
+def guard_prompt(said: str, draft: str, new: str, title: str = "", ctx: list[str] | None = None, known: str = "", today=None) -> str:
     """ctx = the same labeled lines the rewriter saw — without them, things said a few lines up look invented.
     known = 规划器从记忆 / 材料里整理出的事，写手说到不算新加的（离线回放脚本用；线上“规划器出卡”11-18 删了，不传）。"""
     who = (f"佳树这句是回给「{title}」的" + ("（私聊里就是她哥哥本人）" if title == "兄长大人" else "")
            + f"，用「{title}」称呼对方是对的；回复里提到或夸别人时用那个人的称呼也是对的。\n\n") if title else ""
-    before = ("前面的聊天（这里出现过的事不算新加的）：\n" + "\n".join(ctx[-6:]) + "\n\n") if ctx else ""
+    before = ("前面的聊天（参考已确认的内容，佳树此前的推测仍只是推测）：\n" + "\n".join(ctx[-6:]) + "\n\n") if ctx else ""
     op = added_opener(new, draft)
     rule = ("\n\n" + OPENER_RULE.format(op=op)) if op else ""
     extra = (f"\n\n她确实知道的事（从记忆和材料里整理的，改写说到这些不算新加的）：\n{known}") if known else ""
-    return f"{who}{before}对方刚说：{said[-200:]}\n\n草稿：\n{draft}{extra}\n\n改写：\n{new}{rule}"
+    alias_note = people.owner_alias_note()
+    identity = (alias_note + "\n") if alias_note and people.mentions_owner_alias(said + draft + before + new) else ""
+    return f"{date_context(today)}\n{identity}\n{who}{before}对方刚说：{said[-200:]}\n\n草稿：\n{draft}{extra}\n\n改写：\n{new}{rule}"
 
 
 # 开头的应答（"好的兄长大人！""真的嘛！""是的呢哆啦a梦学姐，"）：v3.1 放开以后偶尔用错场合
@@ -181,4 +219,6 @@ def guard_bad(out: str) -> tuple[bool, str]:
         j = None
     if not isinstance(j, dict) or not isinstance(j.get("bad"), bool):
         return True, "核对结果读不懂"
+    if j.get("repeat") is True:
+        return True, "重复了佳树刚说过的意思"
     return j["bad"], str(j.get("what") or "")

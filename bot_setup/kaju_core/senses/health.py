@@ -196,7 +196,7 @@ def rank(cands: list[dict], want: str, cfg: dict, now: float | None = None) -> l
     budget = float(cfg.get("budget_high" if want == "high" else "budget_low", 25 if want == "high" else 12))
     pw = float(cfg.get("price_weight", 0.5))
     tb = float(cfg.get("think_bonus", 1.0))
-    bbm = float(cfg.get("big_bad_minutes", 0) or 0)  # 主模型传 15；看图不传 = 不看
+    bbm = float(cfg.get("big_bad_minutes", 0) or 0)  # 主模型默认 720（12 小时）；看图不传 = 不看
     share = bool(cfg.get("share_tiers", False))
     ok, slow, cold = [], [], []
     for i, c in enumerate(cands):

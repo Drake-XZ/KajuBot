@@ -2093,6 +2093,7 @@ function Start-Poll {
         if ($err -or $null -eq $r) { return }
         $script:BotState = $r
         if ($r.Counts -is [hashtable]) { $script:Counts = $r.Counts }
+        $script:ChanceLoaded = $true
         $script:ChanceSaved = $r.Chance
         if ($null -ne $r.Chance -and -not $script:ChanceDirty -and -not $script:ChanceBusy) {
             $script:ChanceSyncing = $true
@@ -2194,6 +2195,7 @@ $lnkLog.Add_LinkClicked({
 # =====================================================================
 #  群聊主动接话概率
 # =====================================================================
+$script:ChanceLoaded  = $false  # 首次轮询是否已完成（未完成前显示“读取中…”，不误报红字）
 $script:ChanceSaved   = $null   # 配置文件里现在的值（0-100）
 $script:ChanceDirty   = $false  # 滑块动过、还没保存
 $script:ChanceBusy    = $false
@@ -2211,6 +2213,8 @@ function Update-ChanceView {
 
     if ($script:ChanceBusy) {
         $cStatus.Text = "正在保存 $v%…"; $cStatus.ForeColor = $Pal.Sub
+    } elseif (-not $script:ChanceLoaded) {
+        $cStatus.Text = '读取中…'; $cStatus.ForeColor = $Pal.Muted
     } elseif ($null -eq $saved) {
         $cStatus.Text = '读不到聪明插话插件的配置（smart_chime_in）。'; $cStatus.ForeColor = $Pal.RedText
     } elseif ($script:ChanceDirty) {

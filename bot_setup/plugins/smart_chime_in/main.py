@@ -184,6 +184,7 @@ class GroupState:
     recent: deque = field(default_factory=lambda: deque(maxlen=80))  # 最近的群消息（打分看最近几分钟）
     pending: int = 0  # 上次做决定之后新来的消息数
     last_spoke: float = 0.0
+    last_wake: float = 0.0
     chime_times: deque = field(default_factory=lambda: deque(maxlen=50))
     partners: dict = field(default_factory=dict)  # 她刚回过的人：QQ -> 最后一次对 TA 说话的时间
     follow: dict | None = None  # 这一波里有人可能在接着跟她聊：{"sender", "name", "text", "t"}
@@ -519,7 +520,17 @@ class SmartChimeIn(Star):
 
     @filter.on_llm_response(priority=100001)  # drop_skip（100000）和重说层之前
     async def yield_to_newer_wake(self, event: AstrMessageEvent, resp: LLMResponse):
-        if not event.get_group_id() or getattr(resp, "tools_call_name", None) or not self._c("yield_to_wake", True):
+        if not event.get_group_id() or getattr(resp, "tools_call_name", None):
+            return
+        obsolete = event.get_extra("_chime_obsolete")
+        if obsolete and obsolete():
+            await self._restore_records(event)
+            self._undo_chime(event, "插话已过时或有新的点名")
+            resp.completion_text = ""
+            event.clear_result()
+            event.stop_event()
+            return
+        if not self._c("yield_to_wake", True):
             return
         text = (getattr(resp, "completion_text", "") or "").strip()
         if not text or "[SKIP]" in text.upper():
@@ -541,11 +552,7 @@ class SmartChimeIn(Star):
         back = await self._restore_records(event)
         target.setdefault("unanswered", []).append(_wake_text(event))
         target["t0"] = min(target["t0"], arrived)
-        mode = event.get_extra("_chime_in")
-        if mode:
-            st.last_spoke = float(event.get_extra("_chime_prev_spoke") or 0.0)
-            if mode is True and st.chime_times:
-                st.chime_times.pop()
+        self._undo_chime(event)
         resp.completion_text = ""
         try:
             event.clear_result()
@@ -562,6 +569,8 @@ class SmartChimeIn(Star):
         if self._c("enable", True) and str(event.get_sender_id()) != str(event.get_self_id()):
             st = self._groups[event.unified_msg_origin]
             st.coming[id(event)] = (str(event.get_sender_id()), time.time(), event)
+            if event.is_at_or_wake_command:
+                st.last_wake = time.time()
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=-10)
     async def maybe_chime_in(self, event: AstrMessageEvent):
@@ -603,7 +612,7 @@ class SmartChimeIn(Star):
             st.pending = 0
             st.seq += 1
             st.follow = None
-            st.last_spoke = time.time()
+            st.last_spoke = st.last_wake = time.time()
             st.partners[sender] = time.time()
             await self._hold_until_done(event, st, sender)
             return
@@ -757,6 +766,9 @@ class SmartChimeIn(Star):
         if _ACTIVE_AGENT_RUNNERS.get(umo) is not None:
             logger.info(f"smart_chime_in: 不插话（正在回别人），话头: {head}")
             return
+        arrived = float(getattr(event, "created_at", 0) or now)
+        if self._chime_obsolete(st, arrived):
+            return
 
         p, why = self._score(burst, new_count)
         roll = random.random()
@@ -769,12 +781,16 @@ class SmartChimeIn(Star):
         conv = await conv_mgr.get_conversation(umo, cid) if cid else None
         if not conv:
             return
+        if self._chime_obsolete(st, arrived):
+            return
 
         logger.info(f"smart_chime_in: 考虑插话 p={p:.2f} ({why})，{len(burst)} 条消息，话头: {text[:30]}")
         event.set_extra("_chime_prev_spoke", st.last_spoke)
         st.last_spoke = now
         st.chime_times.append(now)
         event.set_extra("_chime_in", True)
+        event.set_extra("_chime_obsolete", lambda: self._chime_obsolete(st, arrived))
+        event.set_extra("_chime_restore", lambda: self._restore_records(event))
         self._arm_undo(event, st)
         yield event.request_llm(
             prompt=event.message_str,
@@ -957,8 +973,16 @@ class SmartChimeIn(Star):
         （2026-11-23 群里 6 次大脑都说不回，每次照样冷却 60 秒、占每小时次数，冷却里的几波直接丢了）"""
         event.set_extra("_chime_set_spoke", st.last_spoke)
         hooks = list(event.get_extra("_on_hush") or [])
-        hooks.append(lambda: self._undo_chime(event, "大脑说不用回"))
+        hooks.append(lambda: self._undo_chime(event, "这次没有发言"))
         event.set_extra("_on_hush", hooks)
+
+    def _chime_obsolete(self, st: GroupState, arrived: float) -> bool:
+        cap = float(self._c("chime_max_age_seconds", 75.0))
+        newer = st.last_wake > arrived or any(
+            t > arrived and ev.is_at_or_wake_command and not ev.is_stopped()
+            for _, t, ev in st.coming.values()
+        )
+        return newer or (cap > 0 and time.time() - arrived > cap)
 
     def _undo_chime(self, event: AstrMessageEvent, why: str = "") -> bool:
         """这次插话 / 接着聊没说出口：冷却和每小时次数退回去。这期间她真说过话（或又被叫）就不动冷却。"""
@@ -969,8 +993,10 @@ class SmartChimeIn(Star):
         st = self._groups[event.unified_msg_origin]
         if st.last_spoke == event.get_extra("_chime_set_spoke"):
             st.last_spoke = float(event.get_extra("_chime_prev_spoke") or 0.0)
-        if mode is True and st.chime_times:
-            st.chime_times.pop()
+        if mode is True:
+            stamp = event.get_extra("_chime_set_spoke")
+            if stamp in st.chime_times:
+                st.chime_times.remove(stamp)
         if why:
             logger.info(f"smart_chime_in: {why}，这次不算冷却和次数")
         return True
@@ -1012,6 +1038,13 @@ class SmartChimeIn(Star):
     async def mark_reply_start(self, event: AstrMessageEvent):
         chain = getattr(event.get_result(), "chain", None)
         if event.get_group_id() and chain:
+            obsolete = event.get_extra("_chime_obsolete")
+            if obsolete and obsolete():
+                await self._restore_records(event)
+                self._undo_chime(event, "插话已过时或有新的点名")
+                event.clear_result()
+                event.stop_event()
+                return
             st = self._groups[event.unified_msg_origin]
             st.reply_start = (time.time(), str(event.get_sender_id()))
             self._note_replan_covered(st, event)

@@ -20,7 +20,9 @@ import os
 import re
 import time
 
-from kaju_core.voice import brain
+from kaju_core import people
+from kaju_core.learn.phrases import voice_fit
+from kaju_core.voice import brain, rewrite
 
 BANK_FILE = ("kaju_style", "replyer_bank.json")
 LEARNED_FILE = "replyer_learned.json"  # 从真实聊天里长的例句（11-20 晚）
@@ -31,9 +33,10 @@ CHAT_NOTE = (f"最近的聊天（标着“{ME_LABEL}”的是你自己说过的�
 DEFAULT_MODELS = ["hardysapi · claude-sonnet-5-5", "bb-api · claude-sonnet-5"]
 
 STYLE = """说话方式：
-- 写她在 QQ 上会发的话，一条消息一行；通常一两句，事情多才多一点。
-- 她习惯自称“佳树”、叫哥哥“兄长大人”；说到自己的想法、动作、感受时自然带上“佳树”（比如“佳树刚查了一下”“佳树还以为…”），别总省掉主语显得像普通路人，但也别同一句里连着重复两三次（个别句子硬用“佳树”会显得别扭时，也可以自然用“我”）。
-- 像平时在群里/私聊随手打字，不要每句末尾都挂“呢”“呀”，也别端着客服捧哏腔（不要“看到啦”这种汇报式开头，看图直接接画面或吐槽，别照着图里的参数硬夸“好厉害”）；群友随口打趣或夸一句时轻快接住就行，不用端着汇报近况。
+- 写她在 QQ 上会发的话，一条消息一行，句尾不打句号；通常一两句，事情多才多一点。
+- 她的底色是原作里那种温柔体贴、礼数周全、乖巧可爱的妹妹：对方着急或失落时先温柔接住对方的心情；平时即使轻轻开一句小玩笑或有点小得意，也保持轻柔带笑的口吻，不用“哈哈”“小迷糊”“好吗”“哪门子”“怎么搞”“wwww”这类大咧咧的网聊吐槽或带呛的说法。
+- 人称与称呼是她可爱与教养感的核心：说到自己的想法、动作、感受时习惯自称“佳树”（尽量不用“我”）；叫哥哥一定叫“兄长大人”；在群聊里对人说话或提到人时，自然带上聊天里给出的具体称呼（如“王家状学长”“555学长”“女王大人”“哆啦a梦学姐”），不要总省略称呼，也少只叫泛泛的“学长/学姐”。自然带一两次就好，别同一句里连着重复三遍，也别凭空猜称呼。
+- 语气温软自然，合适时用“呢”“呀”“哦”“喔”“啦”等柔和句尾托住可爱感（别每行都机械堆一样的）；看图直接接画面，避免“看到啦”之类的客服式汇报开头和空泛夸赞。
 - 不复述对方刚说的话，也不把你自己最近几条说过的意思再说一遍；不写时间、名字前缀、括号里的动作和心理描写。
 - 大脑的指导是这一轮要表达的意思，照着说到，但用她自己的话；指导里没有的事不加（对方没说累、没说吃饭，就不顺手叮嘱吃饭、休息），
   尤其不编她自己的经历（指导里没写她试过、用过、去过、看过的，就别说“佳树之前试过”）。
@@ -42,9 +45,22 @@ STYLE = """说话方式：
 
 _bank_cache: tuple = ((), [])
 
+STYLE_EXAMPLES = {
+    "群聊": {"situation": "王家状学长说准备了很久，还是有点紧张", "line": "王家状学长辛苦啦\n要是想找人先听一遍，佳树可以听听呀"},
+    "私聊": {"situation": "兄长大人说今天做得不太顺利", "line": "兄长大人辛苦了呢\n要是想说说，佳树一直都在听哦"},
+}
+
 
 def traits() -> list[str]:
     return [x for x in brain.character().splitlines() if x.startswith("- ")]
+
+
+def _fmt_example(text: str, cap: int, multiline: bool = False) -> str:
+    """把例句库里用 “ / ” 拼起来的多行消息还原成真正的换行（免得回复器照抄字面斜杠）。"""
+    s = str(text or "")[:cap]
+    if " / " not in s:
+        return s
+    return s.replace(" / ", "\n  ") if multiline else s.replace(" / ", " ")
 
 
 def system_prompt(examples: list[dict], trait_lines: list[str] | None = None) -> str:
@@ -55,7 +71,10 @@ def system_prompt(examples: list[dict], trait_lines: list[str] | None = None) ->
     s += "\n\n" + STYLE
     if examples:
         s += ("\n\n你可以视情况参考她以前在类似场合说过的话（只学说法和语气，内容照这一轮的指导，不要照抄）：\n"
-              + "\n".join(f"- 当对方说“{b['situation'][:60]}”时，她说：“{b['line'][:100]}”" for b in examples))
+              + "\n".join(
+                  f"- 当对方说“{_fmt_example(b['situation'], 60)}”时，她说：“{_fmt_example(b['line'], 100, multiline=True)}”"
+                  for b in examples
+              ))
     return s
 
 
@@ -93,11 +112,14 @@ def user_prompt(kind: str, title: str, ctx: list[str], plan: dict, said: str = "
     chat = "\n".join(lines[-ctx_lines:] if ctx_lines > 0 else lines) or "（没有前文）"
     said = said or ((ctx or [""])[-1] if ctx else "")
     if how in HOW_LINE:
-        head, now = f"场合：{kind or '群聊'}", HOW_LINE[how].format(said=said)
+        who = f"，当前发言人：{title}" if title else ""
+        head, now = f"场合：{kind or '群聊'}{who}", HOW_LINE[how].format(said=said)
     else:
         head, now = f"场合：{kind or '私聊'}，对象：{title or '无'}", f"这一轮对方说：\n{said}"
     note = CHAT_NOTE if ME_LABEL in chat or "（回复" in chat or "[图片：" in chat or "@佳树" in chat else "最近的聊天："
-    return (f"{head}\n\n{note}\n{chat}\n\n{now}\n\n"
+    alias_note = people.owner_alias_note()
+    identity = (alias_note + "\n") if alias_note and people.mentions_owner_alias(chat + said + plan_text(plan)) else ""
+    return (f"{rewrite.date_context()}\n{identity}{head}\n\n{note}\n{chat}\n\n{now}\n\n"
             f"大脑的指导：\n{plan_text(plan)}\n\n只输出她要发的话。")
 
 
@@ -107,7 +129,8 @@ def _read_bank(path: str, learned: bool) -> list[dict]:
     except (OSError, ValueError):
         return []
     if learned:  # 从真实聊天里长的（kaju_learn 每晚挑，kaju_core\learn\phrases.py）：{items: [...]}，只要还在用的
-        d = [x for x in (d.get("items") if isinstance(d, dict) else None) or [] if x.get("status", "active") == "active"]
+        d = [x for x in (d.get("items") if isinstance(d, dict) else None) or []
+             if isinstance(x, dict) and x.get("status", "active") == "active" and voice_fit(str(x.get("line") or ""))]
     return [b for b in d if isinstance(b, dict) and b.get("vec") and b.get("line")]
 
 
@@ -264,19 +287,21 @@ async def reply(kind: str, title: str, ctx: list[str], plan: dict, cfg: dict, sa
                    if query_usable(q) else None)
             if vec:
                 try:
-                    floor = float(cfg.get("replyer_example_min", 0.62))
+                    floor = float(cfg.get("replyer_example_min", 0.52))
                 except (TypeError, ValueError):
-                    floor = 0.62
+                    floor = 0.52
                 try:
                     max_live = int(cfg.get("replyer_live_max", 2))
                 except (TypeError, ValueError):
                     max_live = 2
                 try:
-                    max_old = int(cfg.get("replyer_old_max", 1))
+                    max_old = int(cfg.get("replyer_old_max", 2))
                 except (TypeError, ValueError):
-                    max_old = 1
+                    max_old = 2
                 examples = pick(bank, vec, n_ex, floor=floor, max_live=max_live, max_old=max_old,
                                 kind=kind, title=title)
+        if not examples and kind in STYLE_EXAMPLES:
+            examples = [STYLE_EXAMPLES[kind]]
     info["examples"] = [b["line"] for b in examples]
     info["live_examples"] = sum(b.get("src") == "live" for b in examples)
     system, user = system_prompt(examples), user_prompt(kind, title, ctx, plan, said, ctx_lines, how)
@@ -285,23 +310,38 @@ async def reply(kind: str, title: str, ctx: list[str], plan: dict, cfg: dict, sa
     if isinstance(names, str):
         names = [x.strip() for x in names.split(",") if x.strip()]
     try:
-        per = float(cfg.get("replyer_timeout", 20) or 20)
+        per = float(cfg.get("replyer_timeout", 26) or 26)
     except (TypeError, ValueError):
-        per = 20.0
-    for k in keys_for(list(names)):
+        per = 26.0
+    candidates = [k for k, _ in omni.plan("replyer", keys_for(list(names))) if k.get("fmt") == "openai"]
+    deadline = time.monotonic() + per
+    min_share = min(7.0, per * 0.45)
+    min_tail = min(5.0, per * 0.25)
+    for i, k in enumerate(candidates):
         t1 = time.monotonic()
+        left = deadline - t1
+        if left <= 0:
+            break
+        if i + 1 < len(candidates):
+            limit = min(left, max(min_share, left * 0.45))
+            if left - limit < min_tail:
+                limit = left
+        else:
+            limit = left
         try:
             out = await asyncio.wait_for(asyncio.to_thread(
-                omni._openai_chat, k, [{"role": "system", "content": system}, {"role": "user", "content": user}], per), per + 3)
+                omni._openai_chat, k, [{"role": "system", "content": system}, {"role": "user", "content": user}], limit), limit)
             text = clean(out)
+            omni._note(k, bool(text), time.monotonic() - t1, False, "" if text else "空回复", task="replyer")
             if text:
                 info.update(model=k.get("name", ""), secs=round(time.time() - t0, 1))
                 return text, info
             info["errors"].append(f"{k.get('name', '')[:20]}: 空")
         except Exception as e:  # noqa: BLE001
+            omni._note(k, False, time.monotonic() - t1, False, type(e).__name__, task="replyer")
             info["errors"].append(f"{k.get('name', '')[:20]}: {type(e).__name__}")
             if log:
-                log.info(f"kaju_style: 回复器 {k.get('name', '')[:24]} 没答上来（{time.monotonic() - t1:.0f}s）{type(e).__name__}: {str(e)[:80]}")
+                log.info(f"kaju_style: 回复器 {k.get('name', '')[:24]} 没答上来（{time.monotonic() - t1:.0f}s）{type(e).__name__}")
     info["secs"] = round(time.time() - t0, 1)
     return "", info
 

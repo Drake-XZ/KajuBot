@@ -145,6 +145,11 @@
     "type": "int",
     "default": 6
   },
+  "chime_max_age_seconds": {
+    "description": "主动插话从原消息到达到发送最多等多少秒；0 表示不限时。新点名始终优先。",
+    "type": "float",
+    "default": 75.0
+  },
   "yield_to_wake": {
     "description": "回复写好、还没发时，同一个人在这条之后又叫了她：这次不发，群聊记录放回去，交给叫她那次一起回（不然一件事回两遍）",
     "type": "bool",

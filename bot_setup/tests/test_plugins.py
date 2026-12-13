@@ -2207,6 +2207,9 @@ async def chime_merge_tests():
     red.created_at = _time.time() - 5
     red.set_extra("_chime_in", True)
     red.set_extra("_chime_prev_spoke", 11.0)
+    p._groups[UMO].last_spoke = red.created_at
+    p._groups[UMO].chime_times.append(red.created_at)
+    p._arm_undo(red, p._groups[UMO])
     red.set_extra("_group_context_record_id", "rc")
     gcc.raw_records[UMO].extend(["[女王]: 骗骗你的呀", "[555]: [QQ红包]", "[555]: 给佳树爆米"])
     gcc._record_ids[UMO].extend(["r0", "rc", "rw"])
@@ -2215,11 +2218,13 @@ async def chime_merge_tests():
     gcc._record_ids[UMO] = collections.deque(["rw"])
     wake = msg(FIVE, "555", "给佳树爆米", wake=True)
     await run(p, wake)
+    wake_time = p._groups[UMO].last_spoke
     resp = LLMResponse("呜哇，555学长真的给佳树发红包了")
     await p.yield_to_newer_wake(red, resp)
     expect("yield: chime-in reply dropped", (resp.completion_text, red.is_stopped()), ("", True))
     expect("yield: records back in order", list(gcc._record_ids[UMO]), ["r0", "rc", "rw"])
-    expect("yield: cooldown restored", p._groups[UMO].last_spoke, 11.0)
+    expect("yield: newer wake owns cooldown", p._groups[UMO].last_spoke, wake_time)
+    expect("yield: cancelled insert no longer counted", list(p._groups[UMO].chime_times), [])
     req = ProviderRequest("SYS")
     await p.wake_catch_up(wake, req)
     expect("yield: wake told red packet not answered",

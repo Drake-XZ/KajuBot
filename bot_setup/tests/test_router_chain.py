@@ -165,6 +165,27 @@ out = asyncio.run(ToolLoopAgentRunner(slowp, [gem]).run())
 expect("关了不限时", out.completion_text, "ok:slow")
 cfg["enable"] = True
 
+# 辅助任务只排自己的候选，重复超时的账号移到健康账号之后。
+fresh_health()
+rt._all_chat = lambda: [x1, last]
+rt._model_cfg = lambda: {}
+health.record(router.account_of(x1), router.slot_of(x1), False, 12)
+health.record(router.account_of(x1), router.slot_of(x1), False, 12)
+health.record(router.account_of(last), router.slot_of(last), True, 1)
+expect("辅助任务优先健康候选并过滤已停用 id", rt.order_task(["x1", "removed", "last"], 14), ["last", "x1"])
+
+# 辅助任务短超时（< CANCEL_COUNTS）也会记录并动态把慢账号排到后面；>= CANCEL_COUNTS 不重复记。
+fresh_health()
+rt._all_chat = lambda: [x1, last]
+rt._prov = lambda pid: {"x1": x1, "last": last}.get(pid)
+health.record(router.account_of(x1), router.slot_of(x1), True, 2)
+health.record(router.account_of(last), router.slot_of(last), True, 3)
+rt.note_task("x1", False, 8.0, "任务超时 8.0s", timeout_cancel=True)
+expect("短超时动态降权", rt.order_task(["x1", "last"], 18), ["last", "x1"])
+expect("短超时记了 1 次 streak", health.streak(router.account_of(x1)), 1)
+rt.note_task("x1", False, 25.0, "任务超时 25.0s", timeout_cancel=True)
+expect("长超时不重复记 streak", health.streak(router.account_of(x1)), 1)
+
 rt.uninstall()
 expect("卸载还原", router.ORIG in ToolLoopAgentRunner.__dict__, False)
 

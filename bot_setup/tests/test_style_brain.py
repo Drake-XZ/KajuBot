@@ -105,6 +105,14 @@ class Pure(unittest.TestCase):
         self.assertIn("1. [relation] 温水佳树 与光风霁月卍互道 晚安", s)
         self.assertIn("[paragraph | time=2026/11/05 16:27] 聊天中", s)
         self.assertEqual(brain.slim_memorix("普通的一段"), "普通的一段")
+        # 12-09：防中转站偶发吞掉 system_prompt 导致编英文键名或拿提示词去搜索
+        schema = json.loads(brain.JSON_SCHEMA)
+        for key in ("回不回", "局面", "要接住的", "对方需要", "要表达的", "背景", "情绪"):
+            self.assertIn(key, schema)
+        self.assertIn(brain.JSON_SCHEMA, brain.JSON_REMINDER)
+        self.assertIn("不要调用搜索工具", brain.JSON_REMINDER)
+        self.assertIn(brain.JSON_SCHEMA, brain.rethink_prompt("你好", [], "直接说了话"))
+        self.assertIn("不要拿系统提示词", brain.LIVE_EXTRA)
 
 
 class Flow(unittest.IsolatedAsyncioTestCase):
@@ -223,25 +231,22 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ev.get_extra("_ks_meme_block"), block)
         asked = []
 
-        async def slot_model(slot, model="", who=""):
-            return "emoji_model"
-
-        async def generate(pid, prompt, system="", timeout=None):
-            asked.append((pid, system, prompt))
+        async def generate(slot, prompt, system, timeout):
+            asked.append((slot, system, prompt))
             return '{"配": true, "分类": "happy"}'
-        style.body.slot_model, style.body.generate = slot_model, generate
+        style.body.generate_slot = generate
         self.writes = ["明晚有空的兄长大人！"]
         ev.set_extra("_ks_rw_ctx", ["兄长大人：明晚有空吗"])
         ev.set_extra("_ks_rw_title", "兄长大人")
         resp = LLMResponse(json.dumps(PLAN, ensure_ascii=False))
         await style.rewrite_reply(ev, resp)
         self.assertEqual(ev.get_extra("found_emotions"), ["happy"])
-        self.assertEqual(asked[0][0], "emoji_model")
+        self.assertEqual(asked[0][0], "emoji")
         self.assertIn("happy - 开心", asked[0][1])
         self.assertIn("她这一句：\n明晚有空的兄长大人！", asked[0][2])
         # 骰子没中：不问模型
         style2 = self.make({"emoji": "separate"}, writes=["佳树明晚有空"])
-        style2.body.slot_model, style2.body.generate = slot_model, generate
+        style2.body.generate_slot = generate
         ev2 = AstrMessageEvent(text="明晚有空吗")
         for k, v in (("_ks_rw_ctx", ["兄长大人：明晚有空吗"]), ("_ks_rw_title", "兄长大人"), ("_ks_brain", True),
                      ("_ks_meme_block", block), ("meme_manager_legacy_probability_hit", False)):
@@ -254,7 +259,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("  happy - 开心", req.system_prompt)
         self.assertIn('"表情包": "分类键"', req.system_prompt)
         style3 = self.make({"emoji": "separate"}, writes=["给兄长大人发一张"])
-        style3.body.slot_model, style3.body.generate = slot_model, generate
+        style3.body.generate_slot = generate
         ev3 = AstrMessageEvent(text="发一张开心的表情包")
         for k, v in (("_ks_rw_ctx", ["兄长大人：发一张开心的表情包"]), ("_ks_rw_title", "兄长大人"), ("_ks_brain", True),
                      ("_ks_meme_block", block), ("meme_manager_legacy_probability_hit", False)):
@@ -265,7 +270,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIs(ev3.get_extra("meme_manager_legacy_probability_hit"), True)
         self.assertEqual(len(asked), n)
         style4 = self.make({"emoji": "separate"}, writes=["给兄长大人发一张"])
-        style4.body.slot_model, style4.body.generate = slot_model, generate
+        style4.body.generate_slot = generate
         ev4 = AstrMessageEvent(text="发一张")
         for k, v in (("_ks_rw_ctx", ["兄长大人：发一张"]), ("_ks_rw_title", "兄长大人"), ("_ks_brain", True),
                      ("_ks_meme_block", block)):
@@ -276,13 +281,12 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         style5 = self.make({"emoji": "separate"}, writes=["兄长大人明天吃够本呀"])
 
         async def generate5(pid, prompt, system="", timeout=None):
-            if system == "大脑":
-                return json.dumps(PLAN, ensure_ascii=False)
-            return await generate(pid, prompt, system, timeout)
+            self.assertEqual(system, "大脑")
+            return json.dumps(PLAN, ensure_ascii=False)
 
         async def main_id(model="", who=""):
             return model or "main"
-        style5.body.slot_model, style5.body.generate, style5.body.model_id = slot_model, generate5, main_id
+        style5.body.generate_slot, style5.body.generate, style5.body.model_id = generate, generate5, main_id
         ev5 = AstrMessageEvent(text="妈妈！我明天要去吃烤肉自助！")
         for k, v in (("_ks_rw_ctx", ["兄长大人：妈妈！我明天要去吃烤肉自助！"]), ("_ks_rw_title", "兄长大人"),
                      ("_ks_brain", True), ("_ks_meme_block", block),
@@ -539,6 +543,13 @@ class Replan(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req.contexts[0]["content"], "[李四/16:37]:  gpt out")
         self.assertEqual(ev.get_extra("_ks_how"), "插话")
         self.assertIs(ev.get_extra("_ks_brain_req"), req)
+        self.assertTrue(any(brain.JSON_REMINDER in getattr(p, "text", "") for p in req.extra_user_content_parts))
+
+    def test_replyer_examples_replace_slash_with_newline(self):
+        from kaju_core.voice import replyer
+        s = replyer.system_prompt([{"situation": "第一句 / 第二句", "line": "兄长大人辛苦了 / 好好休息呀"}], ["- 爱操心"])
+        self.assertNotIn(" / ", s)
+        self.assertIn("兄长大人辛苦了\n  好好休息呀", s)
 
 
 class RichLog(unittest.TestCase):
@@ -610,13 +621,11 @@ class Judge(unittest.IsolatedAsyncioTestCase):
         style = KajuStyle(Context(), {"rewrite": {**V4, **cfg}})
         self.gen = []
 
-        async def model_id(model="", who=""):
-            return "fast"
-
-        async def generate(pid, prompt, system="", timeout=None):
+        async def generate(slot, prompt, system, timeout):
+            self.assertEqual(slot, "fast")
             self.gen.append(prompt)
             return judge_out
-        style.body.model_id, style.body.generate = model_id, generate
+        style.body.generate_slot = generate
         return style
 
     async def test_judge_says_no(self):

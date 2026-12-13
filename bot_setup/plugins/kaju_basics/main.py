@@ -451,6 +451,13 @@ class KajuBasics(Browsing, BiliAccount, DouyinAccount, Owner, Star):
         except Exception as e:  # noqa: BLE001
             logger.warning(f"kaju_basics: B站登录检查出错 {type(e).__name__}: {e}")
 
+    def task_model_order(self, ids: list[str], timeout: float) -> list[str]:
+        return self._router.order_task(ids, timeout)
+
+    def note_task_result(self, pid: str, ok: bool, secs: float, why: str = "",
+                         timeout_cancel: bool = False, big: bool = False) -> None:
+        self._router.note_task(pid, ok, secs, why, timeout_cancel=timeout_cancel, big=big)
+
     def _llm_deadline(self) -> float:
         sec = self._sec("llm_deadline")
         if not sec.get("enable", True):

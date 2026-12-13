@@ -47,7 +47,7 @@
       "emoji_timeout": {
         "type": "float",
         "description": "挑表情包最多等几秒（过了这次就不配图）",
-        "default": 10
+        "default": 18
       },
       "replyer_ctx_group": {
         "type": "int",
@@ -66,8 +66,8 @@
       },
       "action_judge_timeout": {
         "type": "float",
-        "description": "把关最多等几秒（没答上来照常回）；11-19 起 25（10 秒那天插话 4 轮 3 轮超时）",
-        "default": 25
+        "description": "插话把关的总时限，含候选模型切换",
+        "default": 16
       },
       "replan": {
         "type": "bool",
@@ -76,7 +76,7 @@
       },
       "replan_timeout": {
         "type": "float",
-        "description": "重想一遍最多等几秒（没答上来就用原来的指导）",
+        "description": "重想一遍最多等几秒。主动插话重想失败会撤回；直接唤醒沿用原指导。",
         "default": 45
       },
       "rethink_timeout": {
@@ -99,8 +99,8 @@
       },
       "replyer_timeout": {
         "type": "float",
-        "description": "回复器每个模型最多等几秒，过了换下一个",
-        "default": 20
+        "description": "回复器调 API 的总时限，含中转站切换",
+        "default": 26
       },
       "replyer_examples": {
         "type": "int",
@@ -144,8 +144,8 @@
       },
       "guard_timeout": {
         "type": "float",
-        "description": "核对最多等几秒",
-        "default": 12
+        "description": "核对总时限，含候选模型切换",
+        "default": 24
       },
       "group_ctx_lines": {
         "type": "int",
@@ -154,7 +154,7 @@
       },
       "guard_provider_id": {
         "type": "string",
-        "description": "核对用哪个提供方（空 = 当前默认；可填关了思考的 deepseek_nothink）",
+        "description": "指定核对提供方；留空时用 model_slots.json 里的 guard 槽按健康度挑选",
         "default": ""
       },
       "guard_backup_provider_id": {

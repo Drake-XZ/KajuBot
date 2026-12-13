@@ -95,6 +95,24 @@ class People:
         self._fresh()
         return str(self.data.get("owner") or "")
 
+    def aliases(self, key: str) -> tuple[str, ...]:
+        """这个人在群里常用的别名/缩写（来自 people.json 的 aliases 字段）。"""
+        self._fresh()
+        raw = (self.data["people"].get(str(key or "").strip()) or {}).get("aliases") or []
+        out, seen = [], set()
+        for item in raw:
+            s = str(item or "").strip()
+            k = s.casefold()
+            if s and k not in seen:
+                seen.add(k)
+                out.append(s)
+        return tuple(out)
+
+    def owner_aliases(self) -> tuple[str, ...]:
+        """兄长大人本人在群里的别名（people.json 里 owner 对应的 aliases）。"""
+        o = self.owner()
+        return self.aliases(o) if o else ()
+
     def key(self, platform: str, account: str, fallback: str = "") -> str:
         """这个号是谁：登记过的认到那个人，没登记的用 fallback（没给就是 default_key）。"""
         self._fresh()
@@ -204,3 +222,29 @@ def owner() -> str:
         return registry().owner()
     except Exception:  # noqa: BLE001 — 身份表坏了不能拖垮插件
         return ""
+
+
+def owner_aliases() -> tuple[str, ...]:
+    """兄长大人本人的群聊别名（来自 people.json）；没配置返回空元组。"""
+    try:
+        return registry().owner_aliases()
+    except Exception:  # noqa: BLE001
+        return ()
+
+
+def owner_alias_note(owner_qq: str = "") -> str:
+    """把 people.json 里登记的兄长别名拼成提示句；没登记返回 ''。"""
+    aliases = owner_aliases()
+    o = owner()
+    if not aliases or (owner_qq and o and str(owner_qq).strip() != o):
+        return ""
+    who = str(owner_qq or o).strip()
+    names = "、".join(aliases)
+    qq_part = f"（QQ {who}）" if who else ""
+    return f"群友说的 {names}（英文不分大小写）都指兄长大人{qq_part}。提起他时用“兄长大人”，不要直呼缩写；当前发言人按其 QQ 身份认。"
+
+
+def mentions_owner_alias(text: str) -> bool:
+    """文本里是否提到兄长大人登记的别名（不分大小写）。"""
+    low = str(text or "").casefold()
+    return bool(low) and any(a.casefold() in low for a in owner_aliases())
