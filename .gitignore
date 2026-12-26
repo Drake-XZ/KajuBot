@@ -3,8 +3,9 @@
 /*
 !/.gitignore
 !/README.md
+!/AGENTS.md
 !/pyproject.toml
-# AGENT.md 是内部交接记录（含真实聊天），只留本机
+# AGENT.md 保留本机跳转说明；历史交接记录含真实聊天，归档在本地 kaju_data/cache/archive/
 
 # 她的代码
 !/bot_setup/
@@ -18,6 +19,12 @@
 /local_vision/*
 !/local_vision/runtime.ps1
 !/local_vision/runtime-launch.cmd
+
+# 本地 infinity-emb（bge-m3 + bge-reranker-v2-m3）的启停脚本，不含 venv 和模型缓存
+!/local_embed/
+/local_embed/*
+!/local_embed/runtime.ps1
+!/local_embed/runtime-launch.cmd
 
 # 数据目录只留说明
 !/kaju_data/

@@ -35,7 +35,7 @@ LIB = DATA / "kaju_lib"                               # 部署好的 kaju_core �
 SITE = INSTANCE / "venv" / "Lib" / "site-packages"
 BACKUP = HOME / "_backup"
 
-NON_PLUGIN_SELF = ("people", "persona")
+NON_PLUGIN_SELF = ("people", "persona", "kaju_mem")
 DB_EXTS = (".db", ".sqlite", ".sqlite3")
 THIRD_PARTY = {"memorix": "astrbot_plugin_memorix", "meme_manager": "meme_manager"}
 LOGINS = ["bili_login.json", "douyin_login.json", "douyin_profile"]  # 原来在 kaju_basics 的数据目录里

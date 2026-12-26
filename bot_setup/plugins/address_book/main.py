@@ -429,11 +429,11 @@ class AddressBook(Star):
         address = str(address or "").strip().strip("“”\"'「」")
 
         if target != sender_id:
-            return "没记：每个人只能改自己的称呼。用佳树的口吻笑着说，要TA本人来跟佳树说才行。"
+            return "没记：每个人只能改自己的称呼。"
         if sender_id == self.owner:
-            return f"没记：兄长大人就是兄长大人，这个称呼不会改。用佳树的口吻撒个娇说佳树只想叫他“{OWNER_ADDRESS}”。"
+            return f"没记：兄长大人就是兄长大人，这个称呼不会改（固定为“{OWNER_ADDRESS}”）。"
         if is_owner_title(address) or "哥哥" in address:
-            return "没记：这个称呼是兄长大人专属的，不能叫别人。用佳树的口吻笑着拒绝，可以说照旧叫TA原来的称呼。"
+            return "没记：这个称呼是兄长大人专属的，不能叫别人。"
         if not address or len(address) > MAX_ADDRESS_LEN:
             return f"没记：称呼需要 1~{MAX_ADDRESS_LEN} 个字。"
 
@@ -447,7 +447,7 @@ class AddressBook(Star):
             }
             await self._save()
         logger.info(f"address_book: {sender_id}({nickname}) 把自己的称呼设为 {address}")
-        return f"已记下：以后叫 {nickname or target} “{address}”。现在用佳树的口吻回应一下。"
+        return f"已记下：以后叫 {nickname or target} “{address}”。"
 
     @filter.llm_tool(name="clear_address")
     async def clear_address(self, event: AstrMessageEvent, target_qq: str = ""):
@@ -459,13 +459,13 @@ class AddressBook(Star):
         sender_id = str(event.get_sender_id() or "")
         target = str(target_qq or "").strip() or sender_id
         if target != sender_id:
-            return "没改：每个人只能改自己的称呼。用佳树的口吻说要TA本人来说才行。"
+            return "没改：仅允许发言人恢复自己的默认称呼。"
         async with self._lock:
             removed = self._book.pop(target, None)
             if removed:
                 await self._save()
         logger.info(f"address_book: {sender_id} 清除了自己的称呼")
-        return f"已恢复默认称呼“{self.address_of(sender_id, event.get_sender_name() or '')}”。现在用佳树的口吻回应一下。"
+        return f"已恢复默认称呼“{self.address_of(sender_id, event.get_sender_name() or '')}”。"
 
     # ---------- 谁是谁（身份表 kaju_core.people） ----------
     @filter.permission_type(filter.PermissionType.ADMIN)

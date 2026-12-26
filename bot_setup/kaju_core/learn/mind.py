@@ -1363,7 +1363,15 @@ class LearnMind:
         if reply and "[SKIP]" not in reply.upper():
             self.credit(event, reply)
             if self._cfg("reading.enable", True):
-                await self._reading_after(event, reply)
+                if self._cfg("reading.async_after", False):
+                    task = asyncio.create_task(self._reading_after(event, reply))
+                    bg = getattr(self, "_bg_tasks", None)
+                    if bg is None:
+                        bg = self._bg_tasks = set()
+                    bg.add(task)
+                    task.add_done_callback(bg.discard)
+                else:
+                    await self._reading_after(event, reply)
         self._take_docs(event, reply)
 
     async def reading_check(self, event: Turn, resp: Answer):

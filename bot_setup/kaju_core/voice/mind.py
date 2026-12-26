@@ -35,7 +35,7 @@ import zoneinfo
 from collections import defaultdict, deque
 from kaju_core.slots import generate_slot  # noqa: E402
 from kaju_core import parts, paths  # noqa: E402
-from kaju_core.voice import asks, brain, concrete, emoji, longctx, replyer, rewrite, routine  # noqa: E402
+from kaju_core.voice import asks, brain, concrete, emoji, guard as voice_guard, longctx, meme as voice_meme, prompts as voice_prompts, replyer, rewrite, routine  # noqa: E402
 from kaju_core.voice.respond import build_note as respond_note  # noqa: E402
 from kaju_core.voice.rhythm import NOTE as RHYTHM_NOTE  # noqa: E402
 from kaju_core.voice.rhythm import restyle  # noqa: E402
@@ -166,14 +166,11 @@ class StyleMind:
                 "【深夜关心】对方自己提到了困/睡觉/熬夜，可以自然回应；"
                 + ("你今晚已经叮嘱过TA早点睡了，这次简短一句就好，别再长篇唠叨。" if nagged else "简单关心一句就好。")
             )
-        if (nagged >= int(cfg.get("max_per_night", 1)) or group_recent
-                or self._rng.random() >= float(cfg.get("nag_chance", 0.3))):
-            return (
-                "【深夜关心】现在虽然很晚了，但这次回复不要催对方睡觉、不要提休息/熬夜/晚安/不早了，"
-                "就正常接着话题聊。"
-                + ("（你今晚已经叮嘱过TA了，再说就唠叨了。）" if nagged else "")
-            )
-        return "【深夜关心】现在很晚了，如果自然的话可以在回复末尾顺带轻轻关心一句早点休息，也可以不提；主要还是正常聊天。"
+        # 与 character.md / brain.py 对齐：对方没提困或睡觉时，不主动催睡或叮嘱休息
+        return (
+            "【深夜关心】现在虽然很晚了，但对方没提休息或睡觉，这次正常接着话题聊，不要主动催对方早点睡。"
+            + ("（你今晚已经叮嘱过TA了，再说就唠叨了。）" if nagged else "")
+        )
 
     def _record_nag(self, event: Turn) -> None:
         uid = str(event.get_sender_id() or "")
@@ -311,18 +308,23 @@ class StyleMind:
             sp = brain.slim(sp)  # 跟大脑规则重复的“说到做到”几条去掉（11-20）
             req.system_prompt = brain.swap_persona(sp, bool(rcfg.get("brain_character", False)), meme=not separate,
                                                    meme_cats=meme_cats)
+            # 更新稳定前缀基线，避免 move_volatile 因人设被替换为大脑任务而 0% 命中
+            if hasattr(event, "set_extra") and event.get_extra("_stable_prefix_base") is not None:
+                m_dyn = re.search(r"\n\n【", req.system_prompt)
+                static_head = req.system_prompt[:m_dyn.start()] if m_dyn else req.system_prompt
+                event.set_extra("_stable_prefix_base", static_head)
             req.system_prompt += "\n\n" + rewrite.date_context() + " 历史消息的相对时间以消息发出当日为准；指导里的事件日期尽量保留绝对年月。"
             if event.get_group_id():
                 if queued := self._queued_replies(event):
                     recent = "\n".join(f"{r.get('t', '')} 佳树：{longctx._clean(r['x'])}" for r in queued)
                     req.system_prompt += "\n\n排队期间佳树已经发过的话（继续看触发消息，别重复发同一个意思）：\n" + recent
-            try:  # 群里在聊 AI：这一轮最后提醒一句“说的不是她”（11-20，长规则老被盖过）；出错不影响换大脑
-                parts = getattr(req, "extra_user_content_parts", None)
-                for p in parts or []:  # Memorix 那段的固定规则和技术信息大脑用不上（11-20 精简）
+            try:  # 群里在聊 AI：只扫描原始聊天消息，不扫描 Memorix 记忆文本（修复 100% 误报）
+                parts_list = getattr(req, "extra_user_content_parts", None)
+                for p in parts_list or []:  # Memorix 那段的固定规则和技术信息大脑用不上（11-20 精简）
                     if isinstance(getattr(p, "text", None), str):
                         p.text = brain.slim_memorix(p.text)
-                if parts:
-                    tp = next((type(p) for p in parts if isinstance(getattr(p, "text", None), str)), None)
+                if parts_list:
+                    tp = next((type(p) for p in parts_list if isinstance(getattr(p, "text", None), str)), None)
                     if tp is not None:
                         def _temp(text: str):
                             item = tp(text=text)
@@ -330,13 +332,13 @@ class StyleMind:
                                 item.mark_as_temp()
                             return item
                         if event.get_group_id():
-                            recent = [getattr(req, "prompt", None) or ""] + [str(getattr(p, "text", "") or "")[-1500:] for p in parts]
-                            if brain.ai_talk(recent):
-                                parts.append(_temp(brain.AI_TALK_NOTE))
+                            raw_chat = [getattr(req, "prompt", None) or "", getattr(event, "message_str", "") or ""]
+                            if voice_prompts.scan_raw_chat_for_ai_talk(raw_chat):
+                                parts_list.append(_temp(brain.AI_TALK_NOTE))
                             if event.get_extra("_ks_how") == "插话":
-                                parts.append(_temp(brain.CHIME_DECISION))
+                                parts_list.append(_temp(brain.CHIME_DECISION))
                         # 对话历史里 assistant 都是佳树的自然口吻正文；在末尾补一句临时提醒，避免 Claude 顺着写正文不给 JSON
-                        parts.append(_temp(brain.JSON_REMINDER))
+                        parts_list.append(_temp(brain.JSON_REMINDER))
             except Exception:  # noqa: BLE001
                 pass
             event.set_extra("_ks_brain", True)
@@ -877,17 +879,41 @@ class StyleMind:
         self.log.info(f"kaju_style: 回复器没写成（{'；'.join(info.get('errors') or []) or '不像回复'}）")
         return ""
 
-    async def _pick_emoji(self, event: Turn, text: str, plan: dict, ctx: list[str]) -> None:
-        """表情包单独挑（emoji.py，rewrite.emoji = "separate"，2026-11-18）：她的话写好以后，“表情包”那一格
-        （model_slots.json 的 emoji）看着这句和心情挑一类，放进 meme_manager 认的 found_emotions。meme_manager 的概率骰子没中就不挑；
-        出任何错都只是这次不配图。"""
+    def _meme_lib(self) -> voice_meme.MemeLibrary:
+        lib = getattr(self, "_native_memes", None)
+        if lib is None:
+            lib = self._native_memes = voice_meme.MemeLibrary()
+        return lib
+
+    async def _pick_emoji(self, event: Turn, text: str, plan: dict, ctx: list[str]) -> str:
+        """表情包选择：
+        - rewrite.emoji == 'replyer': 直接解析回复器输出的 [表情:分类] 或大脑点名，本地 MemeLibrary 选图（不再调用独立表情 LLM，且支持群聊插话！）。
+        - rewrite.emoji == 'separate': 保留既有兼容路径。
+        返回清理掉内联标签后的正文。"""
         cfg = self._sec("rewrite")
+        mode = str(cfg.get("emoji", "brain"))
+        if mode == "replyer":
+            cleaned, inline_cat = voice_meme.extract_meme_intent(text)
+            want = str((plan or {}).get("表情包") or "").strip() or inline_cat
+            if want:
+                lib = self._meme_lib()
+                chat_id = f"g{event.get_group_id()}" if event.get_group_id() else f"p{event.get_sender_id()}"
+                force = bool((plan or {}).get("表情包"))
+                img = lib.pick_image(want, chat_id, force=force)
+                if img is not None:
+                    canon = lib.resolve_category(want)
+                    event.set_extra("_ks_meme_file", str(img))
+                    event.set_extra("found_emotions", [canon])
+                    event.set_extra("meme_manager_legacy_probability_hit", True)
+                    event.set_extra("_ks_meme_label", canon)
+                    self._rec.note("emoji", {"model": "replyer_native", "secs": 0, "pick": canon, "file": img.name})
+            return cleaned
         block = event.get_extra("_ks_meme_block")
-        if str(cfg.get("emoji", "brain")) != "separate" or not block:
-            return
+        if mode != "separate" or not block:
+            return text
         cats = emoji.categories(block)
         if not cats:
-            return
+            return text
         want = str((plan or {}).get("表情包") or "").strip()
         if want in cats:  # 大脑点名要发（对方要了 / 她答应了，brain.MEME_ASK）：不掷骰、不再问模型，一定发（11-19）
             event.set_extra("found_emotions", [want])
@@ -895,11 +921,11 @@ class StyleMind:
             event.set_extra("_ks_meme_label", emoji.label(cats, want))  # kaju_life 记进聊天记录用（11-20）
             self._rec.note("emoji", {"model": "brain", "secs": 0, "pick": want, "raw": "大脑点名"})
             self.log.info(f"kaju_style: 表情包照大脑点名发 {want}")
-            return
+            return text
         if want:
             self.log.info(f"kaju_style: 大脑点名的表情包分类 {want!r} 不在分类里，照常挑")
         if event.get_extra("meme_manager_legacy_probability_hit") is False:
-            return  # 这一轮 meme_manager 掷骰没中：本来就不配图，也不用问模型
+            return text  # 这一轮 meme_manager 掷骰没中：本来就不配图，也不用问模型
         try:
             system, user = emoji.prompt(cats, text, list(_REPLYER_CTX.get() or ctx or []), plan.get("情绪", ""), emoji.own_note(block))
             t0 = time.time()
@@ -914,6 +940,7 @@ class StyleMind:
                 self.log.info(f"kaju_style: 表情包挑了 {key}（{model or 'emoji'}，{time.time() - t0:.1f}s）")
         except Exception as e:  # noqa: BLE001
             self.log.info(f"kaju_style: 挑表情包没成（这次不配图） {type(e).__name__}: {e}")
+        return text
 
     def _note_at(self, event: Turn, plan: dict) -> list[tuple[str, str]]:
         """大脑要 @ 的人（brain.AT_PART，11-21）认成 QQ 号，放进 AT_KEY；外壳在发出去前把 @ 加在开头（put_at，外壳 add_at 调）。
@@ -1208,6 +1235,29 @@ class StyleMind:
             text = self._restyle(text)
         return text
 
+    async def say_plan(self, plan: dict, ctx: list[str] | None = None, said: str = "", title: str = "兄长大人",
+                       kind: str = "私聊", split: bool = True) -> str:
+        """主动发消息直出通道：直接收结构化 plan 交给回复器，跳过「先写散文再 _plan_from_draft」二次规划。"""
+        cfg = self._sec("rewrite")
+        if not plan or not cfg.get("enable", False):
+            return ""
+        wtitle = "" if kind == "说说" else title
+        ref = brain.reference(plan)
+        selection = replyer.SELECTION.set(replyer.SelectionState(source={"text": said}, titles=(title,)))
+        try:
+            new = await self._write(list(ctx or []), plan, kind, wtitle, ref)
+            if not new:
+                return ""
+            bad, why = voice_guard.deterministic_check(ref, new, title=wtitle, kind=kind)
+            if bad:
+                self.log.info(f"kaju_style: 主动计划回复未过确定性检查（{why}）")
+                return ""
+            if split and self._sec("rhythm").get("enable", True):
+                new = self._restyle(new)
+            return new.strip()
+        finally:
+            replyer.SELECTION.reset(selection)
+
     async def say_from_card(self, event: Turn, points: list[str], emotion: str = "平常",
                             attitude: str = "平常", reply_to: str = "", said: str = "") -> str:
         """插件要她先说一句（kaju_basics 看视频前"先去看"）：不用主模型起草，插件给的要点直接拼成指导交给回复器，
@@ -1444,12 +1494,36 @@ class StyleMind:
                 break
             t1 = time.time()
             date_error = rewrite.relative_date_error(draft, new)
+            guard_mode = str(cfg.get("guard_mode", "always") or "always")
             if cfg.get("guard", True) or date_error:
                 errored = False
                 try:
                     latest = [self._own_ctx_line(r) for r in self._queued_replies(event)]
                     check_ctx = [*ctx, *(line for line in latest if line not in ctx)]
-                    res = (True, date_error, True) if date_error else await self._guard(event.message_str or "", draft, new, title, check_ctx)
+                    # 对齐带图注的上下文：Guard 看到与回复器一致的 [图片：...] 与标记前文，消除无图误杀
+                    aligned_ctx = voice_guard.align_guard_context(_REPLYER_CTX.get(), check_ctx, limit=12)
+                    if date_error:
+                        res = (True, date_error, True)
+                    elif guard_mode == "conditional":
+                        det_bad, det_why = voice_guard.deterministic_check(
+                            draft, new, title=title, kind=kind,
+                            tool_receipts=event.get_extra("_ft_calls") or [],
+                            recent_replies=recent,
+                        )
+                        if det_bad:
+                            res = (True, det_why, True)
+                        else:
+                            risky, _ = voice_guard.needs_llm_guard(
+                                tool_receipts=event.get_extra("_ft_calls") or [],
+                                plan=plan, draft=draft, candidate=new, title=title, kind=kind,
+                            )
+                            res = (
+                                await self._guard(event.message_str or "", draft, new, title, aligned_ctx)
+                                if risky
+                                else (False, "", True)
+                            )
+                    else:
+                        res = await self._guard(event.message_str or "", draft, new, title, aligned_ctx)
                 except Exception as e:  # noqa: BLE001
                     res, errored = (True, f"核对失败 {type(e).__name__}"), True
                 bad, what = res[0], res[1]
@@ -1516,7 +1590,7 @@ class StyleMind:
         if self._optional_reply_expired(event):
             self._hush(event, resp)
             return
-        await self._pick_emoji(event, new, plan, ctx)
+        new = await self._pick_emoji(event, new, plan, ctx)
         if self._optional_reply_expired(event):
             self._hush(event, resp)
             return

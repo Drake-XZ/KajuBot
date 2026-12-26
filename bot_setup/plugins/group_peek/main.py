@@ -347,9 +347,9 @@ class GroupPeek(Star):
 
         if not admin:
             if current:
-                return "没发：在群里不能让你去别的群说话。用佳树的口吻婉拒就好。"
+                return "没发：群聊场景不允许跨群发消息。"
             if not self._cfg("send_allow_members", False):
-                return "没发：只有管理员能让你去群里发消息。用佳树的口吻婉拒，可以让TA自己在群里 @ 你。"
+                return "没发：仅管理员可指派向群里发送消息。"
             if not await self._is_member(bot, target["id"], uid):
                 return "没发：对方不在这个群里，不能替TA往群里发消息。"
             limit = int(self._cfg("send_hourly_limit", 5))
@@ -393,7 +393,7 @@ class GroupPeek(Star):
         await self._log_to_group_conversation(event, target, uid, "\n".join(lines))
         quoted = "（引用了TA最近那句话）" if reply_id is not None else ("（没找到TA最近在群里的话，所以没引用）" if rq else "")
         logger.info(f"group_peek: sent to {target['id']} by={uid} reply={reply_id}: {lines[0][:40]}")
-        return f"已经发到「{target['name']}」群里了{quoted}：{' / '.join(lines)}。现在用佳树的口吻简单告诉对方一声就好，别再重复一遍内容。"
+        return f"发送成功：已发往「{target['name']}」{quoted}，内容：{' / '.join(lines)}。"
 
     async def _log_to_group_conversation(self, event: AstrMessageEvent, group: dict, uid: str, text: str):
         """把这条记进群的对话历史，之后在群里聊天时她知道自己说过。"""

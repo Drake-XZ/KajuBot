@@ -103,7 +103,7 @@ class Safety(unittest.TestCase):
             kd.backup_self()
         with zipfile.ZipFile(next(kd.BACKUP.glob("*.zip"))) as archive:
             manifest = json.loads(archive.read("_manifest.json"))
-            self.assertEqual(set(manifest["modules"]), {"people", "persona"})
+            self.assertEqual(set(manifest["modules"]), {"people", "persona", "kaju_mem"})
             self.assertEqual(manifest["file_count"], len(archive.namelist()) - 1)
             for name in ("self/people/people.json", "self/persona/persona.json", "astrbot/data_v4.db"):
                 self.assertEqual(manifest["sha256"][name], hashlib.sha256(archive.read(name)).hexdigest())

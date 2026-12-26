@@ -1476,12 +1476,11 @@ class KajuBasics(Browsing, BiliAccount, DouyinAccount, Owner, Star):
             topic(string): 他让你看某一类的（比如"猫""做饭""pjsk"），就填关键词；没说就留空。正在刷的时候他又让你看别的，也用这个填上（会看完手上这个就换过去）
         """
         if str(event.get_sender_id() or "") != self._owner():
-            return "没去：只有兄长大人本人能让你去刷B站。用佳树的口吻婉拒，说要兄长大人同意才行。"
+            return "没去：只有兄长大人本人能让你去刷B站。"
         said = self.start_browsing(event, minutes, topic)
         if said.startswith(("开始刷", "换过去了")):
-            return (said + "。现在用佳树的口吻回一句就好（比如开开心心答应着去看啦）；你还没看，别说看到了什么，"
-                    "也别说看完了会汇报。")
-        return said + " 用佳树的口吻如实告诉兄长大人。"
+            return said + "（尚未开始观看，别说看到了什么，也别承诺看完会汇报。）"
+        return said
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("佳树刷B站")
@@ -1516,12 +1515,11 @@ class KajuBasics(Browsing, BiliAccount, DouyinAccount, Owner, Star):
             topic(string): 他让你看某一类的（比如"猫""做饭"），就填关键词；没说就留空（抖音搜索有时要验证，搜不了就刷精选）
         """
         if str(event.get_sender_id() or "") != self._owner():
-            return "没去：只有兄长大人本人能让你去刷抖音。用佳树的口吻婉拒，说要兄长大人同意才行。"
+            return "没去：只有兄长大人本人能让你去刷抖音。"
         said = self.start_browsing(event, minutes, topic, site="douyin")
         if said.startswith(("开始刷", "换过去了")):
-            return (said + "。现在用佳树的口吻回一句就好（比如开开心心答应着去看啦）；你还没看，别说看到了什么，"
-                    "也别说看完了会汇报。")
-        return said + " 用佳树的口吻如实告诉兄长大人。"
+            return said + "（尚未开始观看，别说看到了什么，也别承诺看完会汇报。）"
+        return said
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("佳树刷抖音")
@@ -1710,6 +1708,21 @@ class KajuBasics(Browsing, BiliAccount, DouyinAccount, Owner, Star):
         for name in list(req.func_tool.names()):
             if any(fnmatch.fnmatchcase(name, p) for p in pats):  # 可以写通配符：memory_*_admin
                 req.func_tool.remove_tool(name)
+        if self._sec("chat_tools").get("dynamic_prune", False):
+            from kaju_core.voice.prompts import prune_tools_for_turn
+            keep = set(prune_tools_for_turn(
+                req.func_tool.names(),
+                is_private=not bool(event.get_group_id()),
+                is_owner=str(event.get_sender_id() or "") == self._owner(),
+                has_media=bool(req.image_urls) or any(
+                    type(c).__name__ in ("Image", "Video", "File") for c in (event.get_messages() or [])
+                ),
+                text=event.get_message_str() or "",
+                max_tools=int(self._sec("chat_tools").get("max_tools", 12) or 12),
+            ))
+            for name in list(req.func_tool.names()):
+                if name not in keep:
+                    req.func_tool.remove_tool(name)
 
     @filter.on_using_llm_tool()
     async def clean_tool_message(self, event: AstrMessageEvent, tool, tool_args: dict | None):

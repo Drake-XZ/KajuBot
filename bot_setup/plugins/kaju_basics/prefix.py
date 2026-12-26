@@ -20,28 +20,49 @@ def split_units(text: str) -> list[str]:
     return [u for u in SPLIT.split(text) if u]
 
 
+# 必定随轮次变化的动态块：立即挪到末尾 temp 区，绝不进入静态前缀缓存
+ALWAYS_VOLATILE_PREFIXES = (
+    "【此刻的心情】",
+    "【深夜关心】",
+    "【这一轮怎么来的】",
+    "【插话模式】",
+    "【可能在接着跟你聊】",
+    "【这条消息】",
+    "【铭记在心】",
+    "【珍藏的文件】",
+    "【佳树的今天】",
+    "【还没结果的事】",
+    "【你自己刷B站看到的】",
+    "【你最近学到的】",
+    "【你知道的】",
+    "当前日期（北京时间）",
+    "排队期间佳树已经发过的话",
+)
+
+
+def _is_always_volatile(unit: str) -> bool:
+    s = (unit or "").lstrip()
+    return s.startswith(ALWAYS_VOLATILE_PREFIXES)
+
+
 def plan_move(
     base: str, full: str, since: dict[str, float], now: float, stable_seconds: float
 ) -> tuple[str, str, dict[str, float]] | None:
     """Decide what stays in the system prompt and what moves to the end of this turn.
 
-    开头那些已经连续出现 stable_seconds 以上的段落留在系统提示里；从第一段"新"的开始全部挪走。
-    这样隔一两个小时就变的提示（今日日程）不会在系统提示里进进出出，每进出一次都是一次缓存失效。
-
-    Args:
-        base: The system prompt AstrBot built before any plugin appended to it.
-        full: The system prompt after all plugins ran.
-        since: Paragraph text -> first time it was seen (per session).
-        now: Current timestamp.
-        stable_seconds: How long a paragraph must stay unchanged to remain in the system prompt.
-
-    Returns:
-        (new_system_prompt, moved_text, new_since), or None when there is nothing to do.
+    开头那些已经连续出现 stable_seconds 以上的非易变段落留在系统提示里；从第一段"新"或易变段开始全部挪走。
+    支持大脑模式（# 你的任务）替换人设后的静态前缀切分，避免前缀缓存全部失效。
     """
     if full.startswith(base):
         pass
     elif full.startswith(base.rstrip()):
         base = base.rstrip()
+    elif "# 你的任务" in full:
+        # 大脑模式替换了 # Persona Instructions：以首个插件动态块（\n\n【 或 \n\n当前日期）作为静态前缀边界
+        m = re.search(r"\n\n(?:【|当前日期（北京时间）|排队期间佳树已经发过的话)", full[full.find("# 你的任务"):])
+        if not m:
+            return None
+        base = full[: full.find("# 你的任务") + m.start()]
     else:
         return None
     appended = full[len(base):]
@@ -50,7 +71,7 @@ def plan_move(
     units = split_units(appended)
     new_since = {u: since.get(u, now) for u in units}
     k = 0
-    while k < len(units) and now - new_since[units[k]] >= stable_seconds:
+    while k < len(units) and not _is_always_volatile(units[k]) and now - new_since[units[k]] >= stable_seconds:
         k += 1
     moved = "".join(units[k:]).strip()
     if not moved:

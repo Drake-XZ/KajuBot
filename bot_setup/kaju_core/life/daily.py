@@ -123,10 +123,7 @@ def mark_told(plan: dict, umo: str, reply: str) -> list[str]:
     return new
 
 
-NOT_ASKED_NOTE = (
-    "\n\n【佳树的今天】这次对方没问起你自己的生活：专心回应对方说的，"
-    "不要主动讲你今天做了什么、去了哪、买了什么，也别用\"对了\"把话题拐到自己身上。"
-)
+NOT_ASKED_NOTE = ""
 
 
 def render_note(plan: dict, now: dt.datetime, day_start_hour: int = 5,

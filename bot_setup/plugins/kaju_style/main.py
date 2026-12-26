@@ -108,6 +108,14 @@ class KajuStyle(StyleMind, Star):
     @filter.on_decorating_result(priority=-100001)  # 别的插件都改完文字之后：开头 @ 大脑点名的人（11-21）
     async def add_at(self, event: AstrMessageEvent):
         StyleMind.put_at(self, event, lambda qq, name: Comp.At(qq=qq, name=name), Comp.Plain)
+        meme_file = event.get_extra("_ks_meme_file")
+        if meme_file:
+            result = event.get_result()
+            if result and getattr(result, "chain", None) is not None:
+                event.set_extra("_ks_meme_file", None)
+                from_fs = getattr(Comp.Image, "fromFileSystem", None)
+                if callable(from_fs):
+                    result.chain.append(from_fs(str(meme_file)))
 
     @filter.on_agent_done()
     async def restyle_history(self, event: AstrMessageEvent, run_context, response: LLMResponse):

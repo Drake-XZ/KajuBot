@@ -1,0 +1,185 @@
+"""Native meme/sticker library replacing meme_manager runtime hooks and patches.
+
+Reads existing packs directly from kaju_data/self/meme_manager/ (registry.json,
+selection_rules.json, category_aliases.json, packs/<id>/manifest.json & memes/<cat>/*),
+supports Replyer-embedded emotion tags (&&cat&& or [表情:cat]), and works uniformly across
+private chats, direct group replies, AND group chime-in/follow-up turns.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+_INLINE_TAG = re.compile(r"(?:\[表情[：:]\s*([^\]]{1,30})\s*\]|&&([^&\n]{1,30})&&)")
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return default
+
+
+def extract_meme_intent(text: str) -> tuple[str, str]:
+    """Strip inline emotion tags ([表情:key] or &&key&&) and return (clean_text, category_key)."""
+    found = ""
+
+    def _capture(m: re.Match) -> str:
+        nonlocal found
+        if not found:
+            found = (m.group(1) or m.group(2) or "").strip()
+        return ""
+
+    cleaned = _INLINE_TAG.sub(_capture, text or "")
+    lines = [ln.rstrip() for ln in cleaned.splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return "\n".join(lines).strip(), found
+
+
+class MemeLibrary:
+    """Direct local meme selector with alias mapping, per-chat cooldown, and recent de-dup."""
+
+    def __init__(self, root: str | os.PathLike[str] | None = None, *, cooldown_seconds: float = 45.0,
+                 default_prob: float = 0.35, recent_window: int = 8):
+        if root is None:
+            from kaju_core import paths
+            root = paths.self_dir("meme_manager")
+        self.root = Path(root)
+        self.cooldown_seconds = float(cooldown_seconds)
+        self.default_prob = float(default_prob)
+        self._recent: dict[str, deque[str]] = {}
+        self._recent_window = max(1, int(recent_window))
+        self._last_sent: dict[str, float] = {}
+        self._rng = random.Random()
+        self._cache_sig: tuple = ()
+        self._catalog: dict[str, str] = {}
+        self._aliases: dict[str, str] = {}
+        self._files: dict[str, list[Path]] = {}
+
+    def _signature(self) -> tuple:
+        keys = []
+        for rel in ("registry.json", "selection_rules.json", "category_aliases.json"):
+            p = self.root / rel
+            try:
+                st = p.stat()
+                keys.append((rel, st.st_mtime_ns, st.st_size))
+            except OSError:
+                keys.append((rel, 0, 0))
+        return tuple(keys)
+
+    def reload_if_changed(self) -> None:
+        sig = self._signature()
+        if sig == self._cache_sig and self._catalog:
+            return
+        self._cache_sig = sig
+        aliases_raw = _read_json(self.root / "category_aliases.json", {})
+        self._aliases = {
+            str(k).strip(): str(v).strip()
+            for k, v in (aliases_raw.items() if isinstance(aliases_raw, dict) else [])
+            if not str(k).startswith("_") and str(v).strip()
+        }
+
+        reg = _read_json(self.root / "registry.json", {})
+        enabled_packs = [
+            str(p["id"])
+            for p in (reg.get("installed_packs") or [])
+            if isinstance(p, dict) and p.get("enabled", True) and p.get("id")
+        ]
+        rules = _read_json(self.root / "selection_rules.json", {})
+        ordered_packs: list[str] = []
+        for r in rules.get("rules") or []:
+            if isinstance(r, dict) and r.get("scope") == "default":
+                ordered_packs.extend(str(pid) for pid in (r.get("pack_ids") or []) if pid)
+        pack_order = list(dict.fromkeys([*ordered_packs, *enabled_packs]))
+        if not pack_order and (self.root / "packs").is_dir():
+            pack_order = sorted(p.name for p in (self.root / "packs").iterdir() if p.is_dir())
+
+        catalog: dict[str, str] = {}
+        files: dict[str, list[Path]] = {}
+        for pid in pack_order:
+            pdir = self.root / "packs" / pid
+            if not pdir.is_dir():
+                continue
+            manifest = _read_json(pdir / "manifest.json", {})
+            cats = manifest.get("categories") if isinstance(manifest, dict) else {}
+            if isinstance(cats, dict):
+                for raw_cat, meta in cats.items():
+                    canon = self._resolve_raw(str(raw_cat))
+                    desc = str(meta.get("description") or "") if isinstance(meta, dict) else str(meta or "")
+                    if canon not in catalog and desc:
+                        catalog[canon] = desc
+            memes_dir = pdir / "memes"
+            if not memes_dir.is_dir():
+                continue
+            for cdir in sorted(memes_dir.iterdir()):
+                if not cdir.is_dir():
+                    continue
+                canon = self._resolve_raw(cdir.name)
+                imgs = [f for f in sorted(cdir.iterdir()) if f.is_file() and f.suffix.lower() in IMAGE_EXTS]
+                if imgs:
+                    files.setdefault(canon, []).extend(imgs)
+                    catalog.setdefault(canon, canon)
+        self._catalog = {k: v for k, v in catalog.items() if k in files}
+        self._files = files
+
+    def _resolve_raw(self, raw: str) -> str:
+        key = str(raw or "").strip().strip("&").strip()
+        seen = set()
+        while key in self._aliases and key not in seen:
+            seen.add(key)
+            key = self._aliases[key]
+        return key
+
+    def resolve_category(self, raw: str) -> str:
+        self.reload_if_changed()
+        return self._resolve_raw(raw)
+
+    def categories(self) -> dict[str, str]:
+        self.reload_if_changed()
+        return dict(self._catalog)
+
+    def prompt_catalog(self, max_items: int = 18) -> str:
+        """Compact category hint for Replyer's optional inline [表情:分类] output."""
+        cats = self.categories()
+        if not cats:
+            return ""
+        items = list(cats.items())[:max_items]
+        return "、".join(f"{k}({v.split('。')[0][:12]})" if v != k else k for k, v in items)
+
+    def pick_image(
+        self,
+        raw_category: str,
+        chat_id: str,
+        *,
+        force: bool = False,
+        now: float | None = None,
+    ) -> Path | None:
+        """Select a non-recent meme image path for `raw_category`, respecting per-chat cooldown."""
+        self.reload_if_changed()
+        canon = self.resolve_category(raw_category)
+        pool = self._files.get(canon)
+        if not pool:
+            return None
+        now = time.time() if now is None else float(now)
+        if not force:
+            if now - self._last_sent.get(chat_id, 0.0) < self.cooldown_seconds:
+                return None
+            if self._rng.random() > self.default_prob:
+                return None
+        recent = self._recent.setdefault(chat_id, deque(maxlen=self._recent_window))
+        fresh = [p for p in pool if str(p) not in recent]
+        chosen = self._rng.choice(fresh or pool)
+        recent.append(str(chosen))
+        self._last_sent[chat_id] = now
+        return chosen

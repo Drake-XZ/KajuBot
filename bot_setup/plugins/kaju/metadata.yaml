@@ -1,0 +1,5 @@
+name: astrbot_plugin_kaju
+desc: 佳树统一桥接插件：集中管理生命周期、统一记忆库、对话编排与兼容补丁自检
+version: 1.0.0
+author: dsh
+repo: https://github.com/Drake-XZ/KajuBot

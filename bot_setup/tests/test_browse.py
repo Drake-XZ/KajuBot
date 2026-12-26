@@ -396,7 +396,7 @@ async def plugin_tests():
     said = await b.browse_bilibili(friend, minutes=10, topic="猫")
     expect("tool: owner starts", (said.startswith("开始刷B站了（在后台看，最多 10 分钟、3 个视频），先找「猫」相关的"), "别说看到了什么" in said),
            (True, True))
-    expect("tool: already running", await b.browse_bilibili(friend), "已经在刷B站了，还没看完（看完了 0 个）。 用佳树的口吻如实告诉兄长大人。")
+    expect("tool: already running", await b.browse_bilibili(friend), "已经在刷B站了，还没看完（看完了 0 个）。")
     expect("tool: same topic again", (await b.browse_bilibili(friend, topic="猫")).startswith("已经在B站上找「猫」相关的了"), True)
     await b._browsing
     expect("browse: topic passed", candidates.topics, ["猫"])

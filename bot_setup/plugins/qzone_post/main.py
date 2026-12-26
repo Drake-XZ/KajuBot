@@ -292,7 +292,7 @@ class QzonePost(Star):
 
         sender_id = str(event.get_sender_id() or "")
         if not self_initiated and not event.is_admin():
-            return "没发：只有管理员能直接要求你发说说。可以用佳树的口吻婉拒，或者如果你自己真心想记录，再用 self_initiated=true。"
+            return "没发：仅管理员可直接要求发说说；若是自主记录须传 self_initiated=true。"
         if type(event).__name__ == "CronMessageEvent" and self._nmode() != "off":
             logger.info("qzone_post: 旧的定时任务想发说说，挡掉了（每晚的说说现在走 nightly）")
             return "没发：每晚的说说现在由佳树自己的流程写，这次不用发。不用回复任何人。"
@@ -316,7 +316,7 @@ class QzonePost(Star):
         ok, info = await self._publish(content, bool(self_initiated), sender_id, bot=self._bot(event)[1])
         if not ok:
             return f"没发成功：{info}。如实告诉对方没发出去，可以过会儿再试。"
-        return "发布成功，已经发到你的 QQ 空间了。现在用佳树的口吻自然地回应一下。"
+        return "发布成功：已发送到 QQ 空间。"
 
     def _auto_limit(self, now: float) -> str:
         """主动发的频率限制（对话里主动发、每晚的说说一起算）；没超返回 ''。"""

@@ -8,6 +8,7 @@
                                                      机器人在线走 AstrBot 接口（会热重载），离线直接改文件
     python botctl.py clean-cache [--dry] [--all]     清缓存（kaju_data\\cache、抖音浏览器缓存、AstrBot temp），不碰她本人
     python botctl.py backup-self [--accounts]        备份她本人（kaju_data\\self + 人格和聊天记录 + 插件配置）到 _backup
+    python botctl.py embed [start|stop|status]       管理本地 infinity-emb（bge-m3 + bge-reranker-v2-m3）服务
     python botctl.py people [list|init|link 钥匙 平台 号 [备注]|unlink 平台 号|owner 钥匙]
                                                      谁是谁：一个人的 QQ / B站(bili) / 抖音(douyin，sec_uid) 号认成同一个人
 名字可以写短名（kaju_style）或全名（astrbot_plugin_kaju_style）。kaju_core 也算一个名字（改了要重启 AstrBot）。
@@ -15,6 +16,7 @@
 
 import json
 import shutil
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -109,10 +111,22 @@ if __name__ == "__main__":
     if not sys.stdout.isatty():  # 输出进管道（Git Bash、控制台的后台任务）时按 UTF-8 写，不然中文是乱码
         sys.stdout.reconfigure(encoding="utf-8")
     args = sys.argv[1:]
-    if not args or args[0] not in ("deploy", "reload", "config", "clean-cache", "backup-self", "people"):
+    if not args or args[0] not in ("deploy", "reload", "config", "clean-cache", "backup-self", "people", "embed"):
         sys.exit(__doc__)
     cmd, rest = args[0], args[1:]
-    if cmd == "clean-cache":
+    if cmd == "embed":
+        action = (rest[0] if rest else "status").capitalize()
+        if action not in ("Start", "Stop", "Status"):
+            sys.exit("用法：botctl.py embed [start|stop|status]")
+        script = env.kaju_home() / "local_embed" / "runtime.ps1"
+        if not script.is_file():
+            sys.exit(f"找不到本地向量服务脚本：{script}")
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-Action", action],
+            check=False,
+        )
+        raise SystemExit(res.returncode)
+    elif cmd == "clean-cache":
         kajudata.clean_cache(dry="--dry" in rest, everything="--all" in rest)
     elif cmd == "backup-self":
         try:

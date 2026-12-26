@@ -83,6 +83,8 @@ class EmbedService:
         self._lock = threading.Lock()
         self._sessions: dict[asyncio.AbstractEventLoop, aiohttp.ClientSession] = {}
         self._pending: dict[tuple[asyncio.AbstractEventLoop, Key], asyncio.Task[Vector]] = {}
+        self._embed_endpoint = "/v1/embeddings"
+        self._rerank_endpoint = "/rerank"
 
     async def close(self) -> None:
         """Close this loop's pool before stopping the loop."""
@@ -105,7 +107,14 @@ class EmbedService:
     async def _request(self, texts: list[str], url: str, model: str, timeout: float) -> list[Vector]:
         body = {"model": model, "input": texts}
         if self.backend == "infinity":
-            data = await self._post(url.removesuffix("/v1") + "/v1/embeddings", body, timeout)
+            base = url.removesuffix("/v1")
+            try:
+                data = await self._post(base + self._embed_endpoint, body, timeout)
+            except aiohttp.ClientResponseError as exc:
+                if exc.status != 404 or self._embed_endpoint == "/embeddings":
+                    raise
+                self._embed_endpoint = "/embeddings"
+                data = await self._post(base + self._embed_endpoint, body, timeout)
             rows = sorted(data["data"], key=lambda row: row.get("index", 0))
             if any(row.get("index", i) != i for i, row in enumerate(rows)):
                 raise ValueError("invalid embedding indices")
@@ -207,7 +216,14 @@ class EmbedService:
             for offset in range(0, len(documents), self.batch_size):
                 batch = documents[offset : offset + self.batch_size]
                 body = {"query": query, "documents": batch, "model": self.rerank_model, "top_n": len(batch)}
-                data = await self._post(self.url.removesuffix("/v1") + "/rerank", body, timeout)
+                base = self.url.removesuffix("/v1")
+                try:
+                    data = await self._post(base + self._rerank_endpoint, body, timeout)
+                except aiohttp.ClientResponseError as exc:
+                    if exc.status != 404 or self._rerank_endpoint == "/v1/rerank":
+                        raise
+                    self._rerank_endpoint = "/v1/rerank"
+                    data = await self._post(base + self._rerank_endpoint, body, timeout)
                 seen: set[int] = set()
                 for row in data["results"]:
                     i, score = row["index"], float(row["relevance_score"])
