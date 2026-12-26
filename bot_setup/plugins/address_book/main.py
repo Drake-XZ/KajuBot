@@ -103,7 +103,7 @@ def is_owner_title(address: str) -> bool:
     return "兄长" in str(address or "")
 
 
-@register(PLUGIN_NAME, "dsh", "称呼簿：只叫主人兄长大人，别人叫XX学长/学姐，每人只能改自己的称呼", "2.3.0")
+@register(PLUGIN_NAME, "dsh", "称呼簿：“兄长大人”只叫主人，别人默认叫“名字+学长/学姐”（看 QQ 资料的性别），每人只能改自己的称呼（如“女王大人”）；群聊记录带 QQ 号和称呼，分清谁在说话", "2.5.0")
 class AddressBook(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)

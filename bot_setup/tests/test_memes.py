@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 tmp = Path(tempfile.mkdtemp())
 
 if not LIVE:
+    os.environ["ASTRBOT_DASHBOARD_PASSWORD"] = "offline-fixture"
     os.environ["MEMES_TEST_DIR"] = str(tmp)
     root = tmp / "meme_manager"
     for pack in ("kaju_memes", "other"):
@@ -114,9 +115,36 @@ if not LIVE:
             mpath.write_text(json.dumps(mapping, ensure_ascii=False), encoding="utf-8")
             return self.reply(200, {})
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    os.environ["MEMES_TEST_BASE"] = f"http://127.0.0.1:{server.server_address[1]}"
+    if "--in-process" in sys.argv:
+        import io
+        import urllib.request
+        from email.message import Message
+        from urllib.parse import urlsplit
+
+        def dispatch(request, timeout):
+            request = urllib.request.Request(request) if isinstance(request, str) else request
+            handler = Fake.__new__(Fake)
+            handler.path = urlsplit(request.full_url).path
+            handler.headers = Message()
+            for key, value in request.header_items():
+                handler.headers[key] = value
+            handler.headers["Content-Length"] = str(len(request.data or b""))
+            handler.rfile = io.BytesIO(request.data or b"")
+            handler.reply = lambda status, obj: (status, obj)
+            if request.get_method() == "POST":
+                status, body = handler.do_POST()
+            else:
+                status, body = 200, {}
+            response = io.BytesIO(json.dumps(body).encode())
+            response.status = status
+            return response
+
+        urllib.request.urlopen = dispatch
+        os.environ["MEMES_TEST_BASE"] = "http://fixture.invalid"
+    else:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        os.environ["MEMES_TEST_BASE"] = f"http://127.0.0.1:{server.server_address[1]}"
 
 sys.path.insert(0, str(HERE.parent / "tools"))
 import memes  # noqa: E402

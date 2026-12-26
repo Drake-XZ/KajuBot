@@ -40,16 +40,20 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _astrbot_client
+from _astrbot_client import env
+
 SETUP = Path(__file__).resolve().parent.parent
-CORE = Path(r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core")
+CORE = env.astrbot_core_dir()
 DB = CORE / "data" / "data_v4.db"
 PLUGINS = CORE / "data" / "plugins"
-BACKUP = Path(r"D:\JiashuBot\_backup\persona")
-DATA = Path(os.environ.get("KAJU_DATA") or r"D:\JiashuBot\kaju_data")
+BACKUP = env.kaju_home() / "_backup" / "persona"
+DATA = env.kaju_data()
 MASTER = DATA / "self" / "persona"  # 正本：persona.json + persona.txt
 FACTS = DATA / "self" / "kaju_life" / "self_facts.json"
 FACTS_SEED = SETUP / "kaju_core" / "life" / "self_facts_seed.json"
-BASE = "http://127.0.0.1:6185"
+BASE = env.dashboard_url()
 PERSONA_ID = "default"
 DB_FIELDS = ("system_prompt", "begin_dialogs", "tools", "custom_error_message")
 FIELDS = (*DB_FIELDS, "self_facts")
@@ -70,20 +74,19 @@ class PersonaError(Exception):
 
 # ---------------------------------------------------------------- AstrBot 接口
 def _password() -> str:
-    panel = (SETUP / "bot-panel.ps1").read_text(encoding="utf-8-sig")
-    m = re.search(r"^\$Pass\s*=\s*'([^']*)'", panel, re.M)
-    if not m:
-        raise PersonaError("bot-panel.ps1 里找不到 $Pass")
-    return m[1]
+    try:
+        return _astrbot_client.dashboard_password()
+    except RuntimeError as exc:
+        raise PersonaError(str(exc)) from exc
 
 
 class Api:
     def __init__(self) -> None:
         self.token = ""
-        login = self.call("POST", "/api/auth/login", {"username": "astrbot", "password": _password()})
-        if not isinstance(login, dict) or not login.get("token"):
-            raise PersonaError("登录 AstrBot 失败")
-        self.token = login["token"]
+        try:
+            self.token = _astrbot_client.login_token(BASE)
+        except RuntimeError as exc:
+            raise PersonaError(str(exc)) from exc
 
     def call(self, method: str, path: str, body: dict | None = None):
         headers = {"Content-Type": "application/json"}
@@ -107,15 +110,7 @@ class Api:
 
 
 def online() -> bool:
-    if TEST_DIR:
-        return False
-    try:
-        urllib.request.urlopen(BASE, timeout=3)
-        return True
-    except urllib.error.HTTPError:
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    return not TEST_DIR and _astrbot_client.online(BASE)
 
 
 # ---------------------------------------------------------------- 数据库

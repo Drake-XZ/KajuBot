@@ -317,7 +317,7 @@ def bili_links(event, limit: int = 2) -> tuple[list[str], list[str]]:
     return own, quoted[: max(0, limit - len(own))]
 
 
-@register(PLUGIN_NAME, "dsh", "佳树基础：账号白名单、昵称/戳一戳唤醒、等图片描述、视频场景分镜与本地视觉、动图/文件/语音/B站链接、B站小号扫码登录、有许可时自己刷B站、稳定前缀、私聊连发合并、离得远了就引用、本地语音转文字", "1.19.0")
+@register(PLUGIN_NAME, "dsh", "佳树基础：账号白名单、昵称/戳一戳唤醒、等图片描述再回复、看视频/动图/文件/语音/B站链接/抖音链接/听音乐、B站小号扫码登录、有许可时自己刷B站、稳定前缀（提高缓存命中）、私聊连发合并", "1.41.0")
 class KajuBasics(Browsing, BiliAccount, DouyinAccount, Owner, Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)

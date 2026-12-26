@@ -30,7 +30,6 @@ BOND_NOTE = (
     "- 普通的玩笑、斗嘴、善意的调侃、正常的追问不算骚扰，别小题大做，照常聊。兄长大人本人怎么逗你都不算骚扰。"
 )
 OWNER_NOTE = "\n\n- 现在跟你说话的就是兄长大人本人，你最依赖的人。可以放心撒娇、说心里话。"
-OTHER_NOTE = ""  # 11-20：称呼规则（address_book）第一条已经说了“现在跟你说话的是谁、不是兄长大人”，这里不再说一遍
 
 
 class Bond:
@@ -63,7 +62,7 @@ class Bond:
         if not self._c("enable", True) or not owner:
             return ""
         note = BOND_NOTE.format(owner=owner, addr=self.address(owner) or "兄长大人")
-        return note + (OWNER_NOTE if sender == owner else OTHER_NOTE)
+        return note + (OWNER_NOTE if sender == owner else "")
 
     def _connected(self, event) -> bool:
         """连得上 QQ：消息自己带着客户端，或者平台连着。"""

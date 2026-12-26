@@ -28,7 +28,7 @@ PREFIX = {"bili": "bili_", "douyin": "douyin_"}  # QQ 没有前缀
 def default_key(platform: str, account: str) -> str:
     """没登记过的号自己当钥匙：QQ 号原样，B站 bili_<UID>，抖音 douyin_<数字 uid>。"""
     account = str(account or "").strip()
-    return PREFIX.get(platform, "") + account if platform != "qq" else account
+    return account if platform == "qq" else f"{platform}_{account}"
 
 
 def split_key(key: str) -> tuple[str, str]:
@@ -51,19 +51,19 @@ class People:
         self.path = path or os.path.join(paths.self_dir("people"), "people.json")
         self._lock = threading.Lock()
         self._mtime = -1.0
-        self.data: dict = {"owner": "", "people": {}}
+        self.data: dict = {"owner": "", "people": {}, "revoked": []}
         self._index: dict[tuple[str, str], str] = {}
 
     # ---------------------------------------------------------------- 读写
     def _fresh(self) -> None:
         try:
-            mtime = os.path.getmtime(self.path)
+            mtime = os.stat(self.path).st_mtime_ns
         except OSError:
             mtime = 0.0
         if mtime == self._mtime:
             return
         with self._lock:
-            data = {"owner": "", "people": {}}
+            data = {"owner": "", "people": {}, "revoked": []}
             if mtime:
                 try:
                     with open(self.path, encoding="utf-8") as f:
@@ -126,7 +126,15 @@ class People:
 
     def is_owner(self, platform: str, account: str) -> bool:
         owner = self.owner()
-        return bool(owner) and self.key(platform, account) == owner
+        account = str(account or "").strip()
+        if not owner or platform not in PLATFORMS or not account:
+            return False
+        if [platform, account] in self.data["revoked"]:
+            return False
+        return (platform == "qq" and account == owner) or self._index.get((platform, account)) == owner
+
+    def _restore(self, platform: str, account: str) -> None:
+        self.data["revoked"] = [pair for pair in self.data["revoked"] if pair != [platform, account]]
 
     def accounts(self, key: str) -> dict[str, str]:
         """这个人在各平台的号（含钥匙本身那个号）。"""
@@ -156,6 +164,7 @@ class People:
             raise ValueError("钥匙和号都不能空")
         self._fresh()
         people = self.data["people"]
+        self._restore(platform, account)
         moved = ""
         for other, person in list(people.items()):
             accs = person.get("accounts") or {}
@@ -166,7 +175,7 @@ class People:
                     people.pop(other)
         person = people.setdefault(key, {"accounts": {}})
         person.setdefault("accounts", {})
-        if split_key(key) != (platform, account):
+        if platform != "qq" or key != account:
             person["accounts"][platform] = account
         if note:
             person["note"] = note
@@ -176,17 +185,30 @@ class People:
     def unlink(self, platform: str, account: str) -> str:
         self._fresh()
         account = str(account or "").strip()
+        if platform not in PLATFORMS or not account:
+            raise ValueError("平台无效或账号为空")
+        primary = default_key(platform, account)
+        removed = []
         for key, person in self.data["people"].items():
             accs = person.get("accounts") or {}
             if str(accs.get(platform) or "") == account:
                 accs.pop(platform)
-                self.save()
-                return f"{PLATFORMS.get(platform, platform)} {account} 不再认作 {key}"
+                removed.append(key)
+        if primary == self.data.get("owner") or primary in self.data["people"]:
+            pair = [platform, account]
+            if pair not in self.data["revoked"]:
+                self.data["revoked"].append(pair)
+            self.save()
+            return f"{PLATFORMS[platform]} {account} 已撤销主账号授权，保留身份记录 {primary}"
+        if removed:
+            self.save()
+            return f"{PLATFORMS[platform]} {account} 不再认作 {', '.join(removed)}"
         return f"{PLATFORMS.get(platform, platform)} {account} 本来就没登记"
 
     def set_owner(self, key: str) -> None:
         self._fresh()
         key = str(key).strip()
+        self._restore(*split_key(key))
         self.data["owner"] = key
         self.data["people"].setdefault(key, {"accounts": {}}).setdefault("note", "兄长大人本人")
         self.save()

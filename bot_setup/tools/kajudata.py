@@ -7,6 +7,7 @@ kaju_data 的排法见 bot_setup\\kaju_core\\paths.py。由 botctl.py 调用，�
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import shutil
@@ -17,19 +18,25 @@ import sys
 import tempfile
 import time
 import zipfile
+from contextlib import closing
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _astrbot_client import env
+
 SETUP = Path(__file__).resolve().parent.parent
-HOME = SETUP.parent                                   # D:\JiashuBot
-KAJU = Path(os.environ.get("KAJU_DATA") or HOME / "kaju_data")
+HOME = env.kaju_home()
+KAJU = env.kaju_data()
 SELF, ACCOUNTS, CACHE = KAJU / "self", KAJU / "accounts", KAJU / "cache"
-INSTANCE = HOME / "AstrBot-Data" / "instances" / "<INSTANCE_UUID>"
+INSTANCE = env.astrbot_instance_dir()
 DATA = INSTANCE / "core" / "data"
 PLUGIN_DATA = DATA / "plugin_data"
 LIB = DATA / "kaju_lib"                               # 部署好的 kaju_core 在 LIB\kaju_core
 SITE = INSTANCE / "venv" / "Lib" / "site-packages"
 BACKUP = HOME / "_backup"
 
+NON_PLUGIN_SELF = ("people", "persona")
+DB_EXTS = (".db", ".sqlite", ".sqlite3")
 THIRD_PARTY = {"memorix": "astrbot_plugin_memorix", "meme_manager": "meme_manager"}
 LOGINS = ["bili_login.json", "douyin_login.json", "douyin_profile"]  # 原来在 kaju_basics 的数据目录里
 # 浏览器资料夹里的缓存（删了浏览器会自己重建；登录在 Default\Network\Cookies 等处，不在这些里面）
@@ -226,32 +233,38 @@ def clean_cache(dry: bool = False, everything: bool = False) -> None:
 # ---------------------------------------------------------------- backup-self
 
 def _sqlite_copy(src: Path, dst: Path, timeout: float = 30) -> bool:
-    """运行中的数据库也能拿到一致的一份（sqlite 自己的 backup）。被锁住一直拿不到（sqlite 的 backup 会无限重试）
-    就放弃，返回 False，由调用的地方改成直接拷文件。"""
-    import threading
+    """分批在线备份。超时或校验失败时不再使用此副本。"""
+    deadline = time.monotonic() + timeout
 
-    ok: list[bool] = []
+    def progress(status, remaining, total):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"SQLite 备份超时：{src}")
 
-    def run():
-        con = sqlite3.connect(Path(src).as_uri() + "?mode=ro", uri=True, timeout=5)
-        out = sqlite3.connect(dst)
-        try:
-            con.backup(out)
-            ok.append(True)
-        finally:
-            out.close()
-            con.close()
+    with closing(sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)) as con:
+        with closing(sqlite3.connect(dst)) as out:
+            con.backup(out, pages=256, progress=progress, sleep=0.05)
+            return out.execute("PRAGMA quick_check").fetchall() == [("ok",)]
 
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-    t.join(timeout)
-    return bool(ok)
+
+def _snapshot(src: Path, tmp: Path) -> Path:
+    dst = tmp / "snapshot.db"
+    dst.unlink(missing_ok=True)
+    try:
+        if _sqlite_copy(src, dst):
+            return dst
+    except (sqlite3.Error, OSError) as exc:
+        raise RuntimeError(f"SQLite 备份失败：{src}（{exc}）") from exc
+    raise RuntimeError(f"SQLite 备份或 quick_check 失败：{src}")
+
+
+def _walk_error(error):
+    raise error
 
 
 def _add_tree(z: zipfile.ZipFile, folder: Path, arc: str, skip=(), tmp: Path | None = None) -> int:
-    """skip：不要的子目录（相对 folder，/ 分隔）。.db 用 sqlite backup（tmp 给了的话），拿不到就直接拷。"""
+    """只有浏览器资料目录允许直接存放被锁定的数据库。"""
     n = 0
-    for root, dirs, files in os.walk(folder):
+    for root, dirs, files in os.walk(folder, onerror=_walk_error):
         rel_root = Path(root).relative_to(folder)
         dirs[:] = [d for d in dirs if d != "__pycache__" and (rel_root / d).as_posix() not in skip]
         for f in files:
@@ -260,64 +273,90 @@ def _add_tree(z: zipfile.ZipFile, folder: Path, arc: str, skip=(), tmp: Path | N
             if f.endswith(("-wal", "-shm", "-journal")) or f in ("LOCK", "lockfile", "SingletonLock") or rel in skip:
                 continue
             name = f"{arc}/{rel}"
+            browser = arc == "accounts/douyin_profile" and tmp is None
+            if p.suffix.lower() in DB_EXTS and not browser:
+                if tmp is None:
+                    raise RuntimeError(f"SQLite 备份缺少临时目录：{p}")
+                p = _snapshot(p, tmp)
             try:
-                c = tmp / f"{n}.db" if tmp is not None else None
-                if c is not None and f.endswith((".db", ".sqlite", ".sqlite3")) and _sqlite_copy(p, c):
-                    z.write(c, name)
-                else:
-                    z.write(p, name)
+                z.write(p, name)
                 n += 1
-            except (OSError, sqlite3.Error) as e:
-                print(f"  没备份上 {p}: {e}")
+            except OSError as exc:
+                if not browser:
+                    raise
+                print(f"  没备份上 {p}: {exc}")
     return n
 
 
 def backup_self(accounts: bool = False) -> None:
     BACKUP.mkdir(exist_ok=True)
-    out = BACKUP / f"self-{dt.datetime.now():%Y%m%d-%H%M%S}.zip"
-    with tempfile.TemporaryDirectory() as td, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    now = dt.datetime.now().astimezone()
+    out = BACKUP / f"self-{now:%Y%m%d-%H%M%S-%f}.zip"
+    with tempfile.TemporaryDirectory(dir=BACKUP) as td:
         tmp = Path(td)
-        counts = {}
-        for short in _own_plugins() + list(THIRD_PARTY):
-            folder = SELF / short if (SELF / short).exists() else _legacy(short)
-            if folder.exists():  # 没 migrate 之前登录还在 kaju_basics 里：不算她本人，跳过（--accounts 另外放）
-                counts[short] = _add_tree(z, folder, f"self/{short}", tmp=tmp,
-                                          skip={"temp", "web_import_tmp", *LOGINS})
-        db = DATA / "data_v4.db"
-        if db.exists():
-            if _sqlite_copy(db, tmp / "data_v4.db"):
-                z.write(tmp / "data_v4.db", "astrbot/data_v4.db")  # 人格、聊天记录
-            else:
-                print("  data_v4.db 被锁着，直接拷了一份（机器人正在写的话可能不完整）")
-                z.write(db, "astrbot/data_v4.db")
-        cfg = DATA / "config"
-        names = {f"astrbot_plugin_{s}_config.json" for s in _own_plugins()} | \
-                {f"{v}_config.json" for v in THIRD_PARTY.values()}
-        for p in sorted(cfg.glob("*.json")) if cfg.exists() else []:
-            if p.name in names:
-                z.write(p, f"astrbot/config/{p.name}")
-        if accounts:  # 浏览器资料夹里的库被 Chrome 锁着：直接拷文件（tmp=None），不走 sqlite backup
-            caches = {f"douyin_profile/{c}" for c in CHROME_CACHES}
-            if ACCOUNTS.exists():
-                _add_tree(z, ACCOUNTS, "accounts", skip=caches)
-            else:  # 还没 migrate：登录在 kaju_basics 的目录里
-                basics = _legacy("kaju_basics")
-                for f in LOGINS:
-                    p = basics / f
-                    if p.is_file():
-                        z.write(p, f"accounts/{f}")
-                    elif p.is_dir():
-                        _add_tree(z, p, f"accounts/{f}", skip={c for c in CHROME_CACHES})
-            if (DATA / "cmd_config.json").exists():
-                z.write(DATA / "cmd_config.json", "astrbot/cmd_config.json")
-        z.writestr("_说明.txt", (
-            f"佳树本人的备份 {dt.datetime.now():%Y-%m-%d %H:%M}\n"
-            "self/        = kaju_data\\self（每个插件一个目录）\n"
-            "astrbot/     = data_v4.db（人格、聊天记录）+ 插件配置\n"
-            + ("accounts/    = 登录（有 Cookie，别外传）+ cmd_config.json（有 API key）\n" if accounts else "")
-            + "恢复：停机器人 → 解到对应位置 → 启动。\n"
-            + json.dumps(counts, ensure_ascii=False)))
+        partial = tmp / "pending.zip"
+        with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+            counts = _write_backup(z, tmp, accounts)
+        with zipfile.ZipFile(partial, "a") as z:
+            _write_manifest(z, now, accounts, counts)
+        partial.replace(out)
     print(f"备份好了：{out}（{_mb(out.stat().st_size)}）" + ("，含登录和 API key，别外传" if accounts else ""))
+
+
+def _write_backup(z, tmp, accounts):
+    counts = {}
+    for short in _own_plugins() + list(THIRD_PARTY) + list(NON_PLUGIN_SELF):
+        folder = SELF / short if (SELF / short).exists() else _legacy(short)
+        if folder.exists():  # 没 migrate 之前登录还在 kaju_basics 里：不算她本人，跳过（--accounts 另外放）
+            counts[short] = _add_tree(z, folder, f"self/{short}", tmp=tmp,
+                                      skip={"temp", "web_import_tmp", *LOGINS})
+    db = DATA / "data_v4.db"
+    if db.exists():
+        z.write(_snapshot(db, tmp), "astrbot/data_v4.db")
+    cfg = DATA / "config"
+    names = {f"astrbot_plugin_{s}_config.json" for s in _own_plugins()} | \
+            {f"{v}_config.json" for v in THIRD_PARTY.values()}
+    for p in sorted(cfg.glob("*.json")) if cfg.exists() else []:
+        if p.name in names:
+            z.write(p, f"astrbot/config/{p.name}")
+    if accounts:  # 浏览器资料夹里的库被 Chrome 锁着：直接拷文件（tmp=None），不走 sqlite backup
+        if ACCOUNTS.exists():
+            _add_tree(z, ACCOUNTS, "accounts", skip={"douyin_profile"}, tmp=tmp)
+            profile = ACCOUNTS / "douyin_profile"
+            if profile.is_dir():
+                _add_tree(z, profile, "accounts/douyin_profile", skip=CHROME_CACHES, tmp=None)
+        else:  # 还没 migrate：登录在 kaju_basics 的目录里
+            basics = _legacy("kaju_basics")
+            for f in LOGINS:
+                p = basics / f
+                if p.is_file():
+                    z.write(p, f"accounts/{f}")
+                elif p.is_dir():
+                    _add_tree(z, p, f"accounts/{f}", skip=CHROME_CACHES, tmp=None)
+        if (DATA / "cmd_config.json").exists():
+            z.write(DATA / "cmd_config.json", "astrbot/cmd_config.json")
+    z.writestr("_说明.txt", (
+        f"佳树本人的备份 {dt.datetime.now():%Y-%m-%d %H:%M}\n"
+        "self/        = kaju_data\\self（每个插件一个目录）\n"
+        "astrbot/     = data_v4.db（人格、聊天记录）+ 插件配置\n"
+        + ("accounts/    = 登录（有 Cookie，别外传）+ cmd_config.json（有 API key）\n" if accounts else "")
+        + "恢复：停机器人 → 解到对应位置 → 启动。\n"
+        + json.dumps(counts, ensure_ascii=False)))
+    return counts
+
+
+def _write_manifest(z, now, accounts, counts):
+    hashes = {}
+    for name in z.namelist():
+        if name.lower().endswith((*DB_EXTS, ".json")):
+            with z.open(name) as stream:
+                digest = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+                hashes[name] = digest.hexdigest()
+    manifest = {"created_at": now.isoformat(), "modules": sorted(counts), "file_count": len(z.namelist()),
+                "sha256": hashes, "accounts": accounts}
+    z.writestr("_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
 
 
 # ---------------------------------------------------------------- people（谁是谁）

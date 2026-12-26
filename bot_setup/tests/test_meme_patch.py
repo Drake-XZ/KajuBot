@@ -13,13 +13,34 @@ import json
 import logging
 import random
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
-CORE = Path(r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core\data")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from kaju_core import env
+
+CORE = env.astrbot_data_dir()
 PLUGIN = CORE / "plugins" / "meme_manager"
 DATA = CORE / "plugin_data" / "meme_manager"
+# 沙箱无法读取真实表情包时，可显式选择样例目录。仍执行部署插件中的方法。
+if "--fixture" in sys.argv:
+    fixture = tempfile.TemporaryDirectory()
+    DATA = Path(fixture.name)
+    packs = ["kaju_memes", "small", "large"]
+    (DATA / "selection_rules.json").write_text(json.dumps({"rules": [{"scope": "default", "pack_ids": packs}]}))
+    (DATA / "category_aliases.json").write_text(json.dumps({"food": "eating"}))
+    for index, pack in enumerate(packs):
+        folder = DATA / "packs" / pack
+        categories = {"happy": 3 + 12 * index, "food": 2, "eating": 1, "sad": index, "默认分类": 0}
+        for category, count in categories.items():
+            target = folder / "memes" / category
+            target.mkdir(parents=True)
+            for i in range(count):
+                (target / f"{i}.png").touch()
+        (folder / "memes_data.json").write_text(json.dumps({k: k for k in categories}))
+
 EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 
 

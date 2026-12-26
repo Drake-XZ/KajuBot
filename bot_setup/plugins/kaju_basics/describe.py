@@ -271,13 +271,5 @@ class _AstrModels(perceive.Models):
         return hear
 
 
-async def _empty() -> str:
-    return ""
-
-
-async def _empty_dict() -> dict:
-    return {}
-
-
 _temp_dir = perceive.temp_dir
 _unlink = perceive.unlink

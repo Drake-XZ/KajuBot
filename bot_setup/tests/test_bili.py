@@ -23,6 +23,7 @@ PLUGINS = os.path.join(os.path.dirname(HERE), "plugins")
 sys.path.insert(0, os.path.join(HERE, "stubs"))
 sys.path.insert(0, PLUGINS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(PLUGINS)))  # 源码里的 kaju_core
+from kaju_core import env as kaju_env
 os.environ["STUB_DATA"] = tempfile.mkdtemp()
 
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
@@ -305,7 +306,7 @@ def make(cfg=None, answer="这是一期人物解读视频，UP主认为佳树的
         return LLMResponse(answer)
 
     ctx.llm_generate = llm_generate
-    b = kb.KajuBasics(ctx, {"media": cfg or {}})
+    b = kb.KajuBasics(ctx, {"media": cfg or {}, "ollama": {"enable": "--live" in sys.argv}})
     captions = []
 
     async def caption(path, prompt, umo):
@@ -814,7 +815,7 @@ async def live(url: str):
 
     from openai import AsyncOpenAI
 
-    core = r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core"
+    core = str(kaju_env.astrbot_core_dir())
     cfg = json.load(open(os.path.join(core, "data", "cmd_config.json"), encoding="utf-8-sig"))
     src = next(s for s in cfg["provider_sources"] if s["id"] == "deepseek_source")
     key = src.get("key") or src.get("api_key")

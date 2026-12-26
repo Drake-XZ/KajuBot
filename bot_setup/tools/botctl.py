@@ -14,19 +14,20 @@
 """
 
 import json
-import re
 import shutil
 import sys
 import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _astrbot_client
+from _astrbot_client import env
 import kajudata  # noqa: E402
 
 SETUP = Path(__file__).resolve().parent.parent
 SOURCES = SETUP / "plugins"
-DATA = Path(r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core\data")
-BASE = "http://127.0.0.1:6185"
+DATA = env.astrbot_data_dir()
+BASE = env.dashboard_url()
 
 
 def full_name(name: str) -> str:
@@ -40,16 +41,7 @@ def short_name(name: str) -> str:
 def api(path: str, body: dict, token: str | None = None) -> dict:
     """POST to the AstrBot dashboard API (logs in with the panel's password when token is None)."""
     if token is None:
-        # 11-20：仓库公开后 bot-panel.ps1 里的密码换成了假的，真值在 kaju_data\accounts\panel.json（不进仓库）
-        password = ""
-        try:
-            password = json.loads((SETUP.parent / "kaju_data" / "accounts" / "panel.json").read_text(encoding="utf-8-sig")).get("dashboard_password", "")
-        except (OSError, ValueError):
-            pass
-        if not password:
-            panel = (SETUP / "bot-panel.ps1").read_text(encoding="utf-8-sig")
-            password = re.search(r"^\$Pass\s*=\s*'([^']*)'", panel, re.M)[1]
-        token = api("/api/auth/login", {"username": "astrbot", "password": password}, "")["data"]["token"]
+        token = _astrbot_client.login_token(BASE)
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -58,11 +50,7 @@ def api(path: str, body: dict, token: str | None = None) -> dict:
 
 
 def online() -> bool:
-    try:
-        urllib.request.urlopen(BASE, timeout=3)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    return _astrbot_client.online(BASE)
 
 
 def deploy(names: list[str]) -> list[str]:
@@ -127,7 +115,10 @@ if __name__ == "__main__":
     if cmd == "clean-cache":
         kajudata.clean_cache(dry="--dry" in rest, everything="--all" in rest)
     elif cmd == "backup-self":
-        kajudata.backup_self(accounts="--accounts" in rest)
+        try:
+            kajudata.backup_self(accounts="--accounts" in rest)
+        except (OSError, RuntimeError) as exc:
+            sys.exit(f"备份中止：{exc}")
     elif cmd == "people":
         kajudata.people_cmd(rest)
     elif cmd == "deploy":

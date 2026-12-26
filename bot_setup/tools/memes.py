@@ -43,11 +43,15 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _astrbot_client
+from _astrbot_client import env
+
 SETUP = Path(__file__).resolve().parent.parent
-ROOT = Path(r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core\data\plugin_data\meme_manager")
-TRASH = Path(r"D:\JiashuBot\_backup\meme-trash")
+ROOT = env.astrbot_data_dir() / "plugin_data" / "meme_manager"
+TRASH = env.kaju_home() / "_backup" / "meme-trash"
 HASH_CACHE = Path(tempfile.gettempdir()) / "jiashu-meme-hashes.json"
-BASE = "http://127.0.0.1:6185"
+BASE = env.dashboard_url()
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 PRIMARY = "kaju_memes"
 
@@ -81,11 +85,10 @@ class Api:
         self.token = ""
         if not online():
             raise MemeError("机器人没开：改表情包要通过表情包插件，先在控制台启动机器人。")
-        status, body = self.call("POST", "/api/auth/login", {"username": "astrbot", "password": _password()})
-        token = (body.get("data") or {}).get("token") if isinstance(body, dict) else None
-        if status != 200 or not token:
-            raise MemeError(f"登录 AstrBot 失败：{status} {body}")
-        self.token = token
+        try:
+            self.token = _astrbot_client.login_token(BASE)
+        except RuntimeError as exc:
+            raise MemeError(str(exc)) from exc
 
     def call(self, method: str, path: str, body: dict | None = None, raw: bytes | None = None,
              ctype: str = "application/json") -> tuple[int, dict]:
@@ -127,21 +130,14 @@ class Api:
 
 
 def _password() -> str:
-    panel = (SETUP / "bot-panel.ps1").read_text(encoding="utf-8-sig")
-    m = re.search(r"^\$Pass\s*=\s*'([^']*)'", panel, re.M)
-    if not m:
-        raise MemeError("bot-panel.ps1 里找不到 $Pass")
-    return m[1]
+    try:
+        return _astrbot_client.dashboard_password()
+    except RuntimeError as exc:
+        raise MemeError(str(exc)) from exc
 
 
 def online() -> bool:
-    try:
-        urllib.request.urlopen(BASE, timeout=3)
-        return True
-    except urllib.error.HTTPError:
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    return _astrbot_client.online(BASE)
 
 
 # ---------------------------------------------------------------- 读

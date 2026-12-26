@@ -122,7 +122,8 @@ def _load_key(name: str, cache: tuple[float, dict], default_model: str, api: str
     if cache[0] == mtime:
         return cache
     try:
-        d = json.load(open(path, encoding="utf-8-sig"))
+        with open(path, encoding="utf-8-sig") as f:
+            d = json.load(f)
     except Exception:  # noqa: BLE001
         d = {}
     return mtime, _entry(d, default_model, api)
@@ -139,7 +140,8 @@ def _load_list() -> list[dict] | None:
         return None
     if _list_cache[0] != mtime:
         try:
-            d = json.load(open(path, encoding="utf-8-sig"))
+            with open(path, encoding="utf-8-sig") as f:
+                d = json.load(f)
         except Exception as e:  # noqa: BLE001
             # 2026-11-14：兄长手填时少写了个值，整个文件读不出来 → 原来当成一个 key 都没有（出卡全挂）。现在接着用上次读对的那份。
             if _list_cache[1]:
@@ -216,7 +218,8 @@ def _router_table() -> dict:
         return {}
     if mtime != _table_cache[0]:
         try:
-            d = json.load(open(path, encoding="utf-8-sig"))
+            with open(path, encoding="utf-8-sig") as f:
+                d = json.load(f)
             _table_cache = (mtime, d if isinstance(d, dict) else {})
         except Exception as e:  # noqa: BLE001 - 写坏了接着用上次读对的
             _log().warning(f"kaju: model_router.json 格式不对，先接着用上次读到的（{type(e).__name__}: {str(e)[:80]}）")
@@ -234,7 +237,8 @@ def text_keys() -> list[dict]:
         return []
     if mtime != _text_cache[0]:
         try:
-            d = json.load(open(path, encoding="utf-8-sig"))
+            with open(path, encoding="utf-8-sig") as f:
+                d = json.load(f)
             rows = d.get("keys") if isinstance(d, dict) and d.get("enabled", True) is not False else []
             got = []
             for r in rows or []:
@@ -520,7 +524,7 @@ def _image_bytes(path: str) -> tuple[str, bytes]:
 
     from PIL import Image
 
-    data = open(path, "rb").read()
+    data = _read_bytes(path)
     with Image.open(io.BytesIO(data)) as im:
         fmt = (im.format or "").upper()
         mime = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}.get(fmt)
@@ -609,11 +613,9 @@ def _by_health(ks: list[dict]) -> list[dict]:
         return list(ks)
 
 
-def _index(ks: list[dict], k: dict) -> int:
-    for i, x in enumerate(ks):
-        if x is k:
-            return i
-    return 0
+def _read_bytes(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def _label(k: dict) -> str:
@@ -677,7 +679,7 @@ async def look(path: str, prompt: str, timeout: float = 40, task: str = "image")
 async def _ask_gemini(k: dict, file_path: str, kind: str, prompt: str, timeout: float,
                       thinking: str = "") -> tuple[str, dict]:
     """Gemini 原生接口（中转平台也是这个路径）：文件整个放在 inline_data 里，画面和声音一起。"""
-    b64 = base64.b64encode(await asyncio.to_thread(lambda: open(file_path, "rb").read())).decode()
+    b64 = base64.b64encode(await asyncio.to_thread(_read_bytes, file_path)).decode()
     return await asyncio.wait_for(asyncio.to_thread(_gemini_call, k, b64, kind, prompt, timeout, thinking), timeout + 5)
 
 
@@ -685,7 +687,7 @@ async def _ask_openai(k: dict, file_path: str, kind: str, prompt: str, effort: s
     """OpenAI 格式（阿里云百炼的 qwen omni）。"""
     from openai import AsyncOpenAI
 
-    b64 = base64.b64encode(await asyncio.to_thread(lambda: open(file_path, "rb").read())).decode()
+    b64 = base64.b64encode(await asyncio.to_thread(_read_bytes, file_path)).decode()
     if kind == "audio":
         part = {"type": "input_audio", "input_audio": {"data": "data:;base64," + b64, "format": "mp3"}}
     else:

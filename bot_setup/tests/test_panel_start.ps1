@@ -66,7 +66,7 @@ Expect 'needlogin: Code' $x.R.Code 'core'
 Expect 'needlogin: QqCode' $x.R.QqCode 'needlogin'
 Expect 'needlogin: window shown' $script:Shown $true
 Expect 'needlogin: tone' $x.T.Tone 'amber'
-Expect 'needlogin: title' $x.T.Title '已启动（QQ 没连上）'
+Expect 'needlogin: title' $x.T.Title '上线了（QQ 没连上）'
 Expect 'needlogin: no adapter wait' $script:LinkTries 0
 
 # 3. SnowLuma 起不来：不等 QQ，她照样上线
@@ -95,7 +95,7 @@ Expect 'astrfail: tone' $x.T.Tone 'red'
 $x = Run @{ Initial = $down; AstrUp = $true; ModelUp = $false; LumaUp = $true; Login = 'online'; LinkAfter = 1 }
 Expect 'nomodel: Ok' $x.R.Ok $true
 Expect 'nomodel: tone' $x.T.Tone 'amber'
-Expect 'nomodel: mentions model' ($x.T.Detail -like '*本地模型*') $true
+Expect 'nomodel: mentions model' ($x.T.Detail -like '*记忆模型*') $true
 
 # 7. 她本人已经在线、只缺 QQ（看门狗 / 「连 QQ」按钮）：不重启 AstrBot，只补 QQ
 $x = Run @{ Initial = @{ Astr = $true; Model = $true; Luma = $true; Running = $false }; AstrUp = $true; ModelUp = $true; LumaUp = $true; Login = 'online'; LinkAfter = 1 }
@@ -109,7 +109,7 @@ Expect 'already: nothing started' $script:Started.Count 0
 
 # 9. 停止的结果文字
 $t = Get-ResultText ([pscustomobject]@{ Kind = 'stop'; Ok = $false; State = [pscustomobject]@{ Astr = $false; Model = $true; Luma = $false; BotQq = $true } })
-Expect 'stop leftover text' ($t.Detail -like '*本地模型、小号 QQ*') $true
+Expect 'stop leftover text' ($t.Detail -like '*记忆模型、小号 QQ*') $true
 
 if ($script:Fail) { Write-Output "panel start tests: $($script:Fail) FAILED"; exit 1 }
 Write-Output 'panel start tests: ALL PASSED'

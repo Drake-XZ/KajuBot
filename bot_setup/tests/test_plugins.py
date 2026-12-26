@@ -1,7 +1,7 @@
 """Offline tests for the custom plugins — no running AstrBot needed (astrbot is stubbed).
 
 Run with AstrBot's venv python (it has aiohttp / tzdata):
-    D:\\JiashuBot\\AstrBot-Data\\instances\\<INSTANCE_UUID>\\venv\\Scripts\\python.exe -I D:\\JiashuBot\\bot_setup\\tests\\test_plugins.py
+    python -I bot_setup/tests/test_plugins.py
 Exit code 0 = all passed.
 """
 
@@ -29,6 +29,13 @@ from astrbot.api.provider import LLMResponse, ProviderRequest  # noqa: E402
 from astrbot.api.star import Context  # noqa: E402
 
 failures = []
+IN_PROCESS = "--in-process" in sys.argv
+if IN_PROCESS:
+    # 沙箱禁用本机 TCP 时，不让后台巡检误启动本机模型。
+    from unittest.mock import AsyncMock, Mock, patch
+    from kaju_basics.main import KajuBasics
+    KajuBasics._ollama_loop = AsyncMock()
+
 
 
 def expect(label, got, want):
@@ -1356,14 +1363,34 @@ async def deadline_tests():
             pass
         return resp
 
-    app = web.Application()
-    app.router.add_post("/v1/chat/completions", handler)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]
-    client = openai.AsyncOpenAI(api_key="k", base_url=f"http://127.0.0.1:{port}/v1", timeout=0.5, max_retries=0)
+    if IN_PROCESS:
+        import httpx
+
+        class KeepAlive(httpx.AsyncByteStream):
+            def __init__(self, hang):
+                self.hang = hang
+
+            async def __aiter__(self):
+                for _ in range(10_000 if self.hang else 3):
+                    yield b"\n"
+                    await asyncio.sleep(0.1)
+                yield ok_body
+
+        def respond(request):
+            return httpx.Response(200, headers={"Content-Type": "application/json"},
+                                  stream=KeepAlive(json.loads(request.content)["model"] == "hang"))
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(respond), timeout=0.5)
+        client = openai.AsyncOpenAI(api_key="k", http_client=http, timeout=0.5, max_retries=0)
+    else:
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        client = openai.AsyncOpenAI(api_key="k", base_url=f"http://127.0.0.1:{port}/v1", timeout=0.5, max_retries=0)
     msgs = [{"role": "user", "content": "hi"}]
     deadline.uninstall()  # basics_tests 里的实例已经装过一次
     original = AsyncCompletions.create
@@ -1397,7 +1424,8 @@ async def deadline_tests():
         deadline.uninstall()
         expect("deadline uninstall restores", AsyncCompletions.create, original)
         await client.close()
-        await runner.cleanup()
+        if not IN_PROCESS:
+            await runner.cleanup()
 
     # 流式请求不套时限
     class Fake:
@@ -2536,15 +2564,22 @@ asyncio.run(long_post_and_stale_tests())
 async def ollama_tests():
     from kaju_basics import ollama
 
-    server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    expect("ollama: open port is up", await ollama.is_up("127.0.0.1", port), True)
-    server.close()
-    await server.wait_closed()
-    expect("ollama: closed port is down", await ollama.is_up("127.0.0.1", port, 1.0), False)
+    if IN_PROCESS:
+        writer = Mock(wait_closed=AsyncMock())
+        with patch.object(asyncio, "open_connection", side_effect=[(None, writer), ConnectionRefusedError()]):
+            expect("ollama: open port is up", await ollama.is_up("localhost", 1234), True)
+            writer.close.assert_called_once()
+            expect("ollama: closed port is down", await ollama.is_up("localhost", 1234), False)
+    else:
+        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        expect("ollama: open port is up", await ollama.is_up("127.0.0.1", port), True)
+        server.close()
+        await server.wait_closed()
+        expect("ollama: closed port is down", await ollama.is_up("127.0.0.1", port, 1.0), False)
     ok, said = await ollama.start(r"D:\no\such\runtime.ps1")
     expect("ollama: missing script", (ok, "找不到" in said), (False, True))
-    if os.path.isfile(r"D:\JiashuBot\local_vision\runtime.ps1"):  # 真脚本：已经在跑时 Start 什么都不做，报 running
+    if not IN_PROCESS and os.path.isfile(r"D:\JiashuBot\local_vision\runtime.ps1"):  # 真脚本：已经在跑时 Start 什么都不做，报 running
         ok, said = await ollama.start(r"D:\JiashuBot\local_vision\runtime.ps1")
         expect("ollama: real Start is idempotent", (ok, '"running"' in said), (True, True))
 
@@ -2576,7 +2611,19 @@ def prewarm_server():
     return srv.server_address[1], hits
 
 
-warm_port, warm_hits = prewarm_server()
+if IN_PROCESS:
+    from urllib.parse import urlsplit
+    import aiohttp
+    from contextlib import asynccontextmanager
+
+    warm_port, warm_hits = 11435, []
+
+    @asynccontextmanager
+    async def capture_post(self, url, *, json):
+        warm_hits.append((urlsplit(url).path, json))
+        yield AsyncMock()
+else:
+    warm_port, warm_hits = prewarm_server()
 warm_kb = importlib.import_module("kaju_basics.main").KajuBasics(Context(), {"ollama": {"port": warm_port}})
 
 
@@ -2608,7 +2655,11 @@ async def prewarm_tests():
                                                                 "rewrite_prewarm"), False)
 
 
-asyncio.run(prewarm_tests())
+if IN_PROCESS:
+    with patch.object(aiohttp.ClientSession, "post", capture_post):
+        asyncio.run(prewarm_tests())
+else:
+    asyncio.run(prewarm_tests())
 
 
 # ------------------------------------------------------------------ smart_chime_in：冷却完再看一眼（2026-11-09）

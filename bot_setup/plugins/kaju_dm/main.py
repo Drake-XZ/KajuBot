@@ -31,7 +31,7 @@ from kaju_platforms.dm.mind import DmMind  # noqa: E402
 from kaju_astr import AstrBody, plugin_log  # noqa: E402
 
 
-@register(PLUGIN_NAME, "dsh", "B站私信：互关的人能私信佳树聊天、发视频；回关和多看的视频要兄长在 QQ 同意", "1.6.0")
+@register(PLUGIN_NAME, "dsh", "佳树私信：和她互关的人能在B站私信她聊天、发视频（像 QQ 私聊一样回）；她回关别人、别人每天超过 3 条的视频，都要兄长在 QQ 同意", "1.6.0")
 class KajuDm(DmMind, Star):
     def __init__(self, context: Context, config: dict | None = None):
         Star.__init__(self, context)

@@ -32,7 +32,7 @@ function Write-Status {
         }
     }
     [pscustomobject]@{ state = $state; pid = $(if ($process) { $process.Id } else { $null });
-        url = $serviceUrl; version = $version; model = 'qwen3-vl:4b-instruct' } | ConvertTo-Json -Compress
+        url = $serviceUrl; version = $version; model = 'bge-m3' } | ConvertTo-Json -Compress
 }
 
 if ($Action -eq 'Status') { Write-Status; return }
@@ -72,15 +72,12 @@ $settings = @{
     TMP = Join-Path $PSScriptRoot 'tmp'
     CUDA_CACHE_PATH = Join-Path $PSScriptRoot 'cache\cuda'
     OLLAMA_NO_CLOUD = '1'
-    # 2026-11-04: requests never exceed ~2k tokens (one image sheet + short prompt), so 4096 is enough;
-    # q8_0 KV cache halves it again. That lets vision + rewriter + bge-m3 (~6.3 GB) stay loaded together
-    # instead of evicting each other (vision 8 s / rewriter 2 s reloads).
     OLLAMA_CONTEXT_LENGTH = '4096'
     OLLAMA_FLASH_ATTENTION = '1'
     OLLAMA_KV_CACHE_TYPE = 'q8_0'
     OLLAMA_KEEP_ALIVE = '10m'
     OLLAMA_NUM_PARALLEL = '1'
-    OLLAMA_MAX_LOADED_MODELS = '3'
+    OLLAMA_MAX_LOADED_MODELS = '1'
     OLLAMA_DEBUG = '0'
     OLLAMA_DEBUG_LOG_REQUESTS = '0'
 }

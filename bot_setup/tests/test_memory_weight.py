@@ -26,6 +26,7 @@ from test_memory_review import offline
 offline()
 sys.path.insert(0, PLUGINS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(PLUGINS)))  # 源码里的 kaju_core
+from kaju_core import env as kaju_env
 _temporary_data = tempfile.TemporaryDirectory()
 DATA = _temporary_data.name
 os.environ["STUB_DATA"] = DATA
@@ -485,7 +486,7 @@ async def live():
     """真模型 + 真数据副本：看挑出来的铭记和打的分量是否合理（只打印，不判对错）。"""
     from openai import AsyncOpenAI
 
-    core = r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core"
+    core = str(kaju_env.astrbot_core_dir())
     cfg = json.load(open(os.path.join(core, "data", "cmd_config.json"), encoding="utf-8-sig"))
     src = next(s for s in cfg["provider_sources"] if s["id"] == "deepseek_source")
     key = src.get("key") or src.get("api_key")

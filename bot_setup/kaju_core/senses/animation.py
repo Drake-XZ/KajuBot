@@ -224,6 +224,3 @@ def build(im, max_edge: int = 1280, max_frames: int = 8):
     finally:
         for c in cells:
             c[3].close()
-
-
-# ------------------------------------------------------------ 换掉 AstrBot 自带的

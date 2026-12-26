@@ -18,6 +18,7 @@ PLUGINS = os.path.join(os.path.dirname(HERE), "plugins")
 sys.path.insert(0, os.path.join(HERE, "stubs"))
 sys.path.insert(0, PLUGINS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(PLUGINS)))  # 源码里的 kaju_core
+from kaju_core import env as kaju_env
 DATA = tempfile.mkdtemp()
 os.environ["STUB_DATA"] = DATA
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -244,7 +245,7 @@ async def live():
     """真模型给几种分享评分量（只打印）。"""
     from openai import AsyncOpenAI
 
-    core = r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core"
+    core = str(kaju_env.astrbot_core_dir())
     cfg = json.load(open(os.path.join(core, "data", "cmd_config.json"), encoding="utf-8-sig"))
     src = next(s for s in cfg["provider_sources"] if s["id"] == "deepseek_source")
     key = src.get("key") or src.get("api_key")

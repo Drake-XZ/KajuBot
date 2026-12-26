@@ -5,7 +5,7 @@
 # memorix/amemorix/bootstrap.py: 启动时 load() 后调 warmup_index(force_train=False)，把 vectors.bin 回放进检索索引（原版这条启动路径不调，每次启动后向量检索都是空的 "Indices are empty"，只能按关键词找；2026-11-02 发现）
 # memorix/memory_injection.py: 每条消息自动带上记忆时，命中的那几条也排进反馈纠错（原版只有 search_memory 工具查到的才排；她几乎不主动调它，所以开了 integration.feedback_correction_enabled 也等于没开）。后台 create_task，不耽误回复（2026-11-13）
 # _conf_schema.json: integration 里加 feedback_correction_window_hours（原版 schema 没有，存配置时被丢掉，窗口只能是默认 12 小时；2026-11-13 设成 3）
-# memorix/providers/astrbot_provider_bridge.py: 没单独填 chat_provider_id 时，先照她的“记忆”那一格（kaju_data/accounts/model_slots.json 的 memory，kaju_core/slots.py）从前往后试（每个 60 秒），都不行再用原来的当前聊天模型；单独填了就照旧（2026-11-18 兄长：“接上”）
+# memorix/providers/astrbot_provider_bridge.py: 没单独填 chat_provider_id 时，先照她的“记忆”那一格（kaju_data/accounts/model_slots.json 的 memory，kaju_core/slots.py）从前往后试（跳过冷却账号，最多 3 个，每个 25 秒，总计 60 秒），都不行再用原来的当前聊天模型；单独填了就照旧（2026-11-18 兄长：“接上”）
 # 打补丁: cd <core>\data\plugins\astrbot_plugin_memorix && git apply --ignore-whitespace <本文件>  (或 patch -p1 < 本文件)，再重载插件
 --- a/memorix/services/person_fact_writeback_service.py
 +++ b/memorix/services/person_fact_writeback_service.py
@@ -87,7 +87,31 @@
              return ""
 --- a/_conf_schema.json
 +++ b/_conf_schema.json
-@@ -831,6 +831,12 @@
+@@ -107,6 +107,23 @@
+     "description": "记忆检索",
+     "hint": "检索配置影响 LLM 接收到的上下文质量。合理的参数能在召回率和精度之间取得平衡。",
+     "items": {
++        "search": {
++          "type": "object",
++          "description": "检索范围",
++          "items": {
++            "source_empty_fallback": {
++              "type": "object",
++              "description": "无结果时跨会话回退",
++              "items": {
++                "enabled": {
++                  "type": "bool",
++                  "description": "允许跨会话回退",
++                  "default": false
++                }
++              }
++            }
++          }
++        },
+       "top_k_final": {
+         "type": "int",
+         "description": "最终回忆的记忆条数",
+@@ -831,6 +848,12 @@
          "hint": "开启后允许后台根据反馈任务尝试纠正长期记忆。",
          "default": false
        },
@@ -102,10 +126,12 @@
          "description": "记忆模糊修正",
 --- a/memorix/providers/astrbot_provider_bridge.py
 +++ b/memorix/providers/astrbot_provider_bridge.py
-@@ -7,6 +7,33 @@
+@@ -5,6 +5,53 @@
+ import asyncio
+ import json
  from typing import Any, Dict, Optional, Tuple
- 
- 
++
++
 +def _memory_slot_ids(ctx: Any) -> list:
 +    """她的“记忆”那一格里填的、AstrBot 里确实有的模型 id（kaju_core 不在 / 没填 / 读不了都返回 []）。"""
 +    try:
@@ -121,22 +147,40 @@
 +
 +
 +async def _try_memory_slot(ctx: Any, prompt: str, temperature: float, max_tokens: int) -> str:
++    from kaju_core.senses import health
++
++    loop = asyncio.get_running_loop()
++    deadline = loop.time() + 60
++    attempts = 0
 +    for pid in _memory_slot_ids(ctx):
++        if attempts >= 3 or loop.time() >= deadline:
++            break
++        provider = ctx.get_provider_by_id(pid)
++        cfg = provider.provider_config
++        acc = health.account(cfg.get("api_base", ""), provider.get_current_key())
++        if health.cooled(acc):
++            continue
++        slot = f"{acc}|{cfg.get('model', '')}|{pid}"
++        start = loop.time()
++        attempts += 1
++        ok, why = False, "empty_or_error"
 +        try:
 +            resp = await asyncio.wait_for(ctx.llm_generate(
-+                chat_provider_id=pid, prompt=prompt, temperature=temperature, max_tokens=max_tokens), timeout=60)
++                chat_provider_id=pid, prompt=prompt, temperature=temperature,
++                max_tokens=max_tokens), timeout=min(25, deadline - start))
 +            text = str(getattr(resp, "completion_text", "") or "")
-+            if text and getattr(resp, "role", "") != "err":
++            if text.strip() and getattr(resp, "role", "") != "err":
++                ok, why = True, ""
 +                return text
-+        except Exception:
-+            continue
++        except Exception as exc:
++            why = type(exc).__name__
++        finally:
++            health.record(acc, slot, ok, loop.time() - start, why=why)
 +    return ""
-+
-+
+
+
  class AstrBotProviderBridge:
-     """AstrBot Context bridge for provider selection and invocation."""
- 
-@@ -40,6 +67,13 @@
+@@ -40,6 +87,13 @@
          if ctx is None:
              raise RuntimeError("AstrBot context is not available")
  
@@ -150,6 +194,29 @@
          provider_id = await self.resolve_chat_provider_id(unified_msg_origin)
          if not provider_id:
              raise RuntimeError("chat provider is not configured")
+@@ -56,9 +110,9 @@
+ class AstrBotLLMClient:
+     """Summary-compatible chat client backed by AstrBot llm_generate."""
+
+-    def __init__(self, *, provider_bridge: AstrBotProviderBridge, max_retries: int = 3):
++    def __init__(self, *, provider_bridge: AstrBotProviderBridge, max_retries: int = 1):
+         self.provider_bridge = provider_bridge
+-        self.max_retries = max(1, int(max_retries))
++        self.max_retries = 1  # summary_service may explicitly request more
+
+     async def complete(
+         self,
+--- a/memorix/core/utils/search_execution_service.py
++++ b/memorix/core/utils/search_execution_service.py
+@@ -466,7 +466,7 @@
+                             _get_config_value(
+                                 plugin_config,
+                                 "retrieval.search.source_empty_fallback.enabled",
+-                                True,
++                                False,
+                             )
+                         )
+                     ):
 --- a/memorix/core/utils/episode_segmentation_service.py
 +++ b/memorix/core/utils/episode_segmentation_service.py
 @@ -74,18 +74,22 @@

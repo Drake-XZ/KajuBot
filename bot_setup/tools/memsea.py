@@ -34,8 +34,11 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _astrbot_client import env
+
 SETUP = Path(__file__).resolve().parent.parent
-DATA = Path(r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core\data")
+DATA = env.astrbot_data_dir()
 TEMPLATE = SETUP / "memsea" / "template.html"
 OUT_HTML = SETUP / "memsea" / "out" / "memory-sea.html"
 
@@ -432,7 +435,7 @@ def build_scene(data_dir: Path = DATA, now: float | None = None) -> dict:
         start_hour = 5
     owner = ""
     if data_dir == DATA:  # 兄长是谁以身份表为准（kaju_core.people）；拿数据副本测试时没有身份表，用老配置
-        kaju = Path(os.environ.get("KAJU_DATA") or r"D:\JiashuBot\kaju_data")
+        kaju = env.kaju_data()
         owner = str(read_json(kaju / "self" / "people" / "people.json", {}).get("owner") or "").strip()
     owner = owner or str(read_json(cfg / "astrbot_plugin_address_book_config.json", {}).get("owner_qq") or DEFAULT_OWNER).strip()
 

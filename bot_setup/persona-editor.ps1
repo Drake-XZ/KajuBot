@@ -10,7 +10,7 @@
 # 还能看历史版本：每次保存前，tools\persona.py 会把当时的版本备份到 D:\JiashuBot\_backup\persona\。
 # 读写都交给 tools\persona.py：机器人在线走 AstrBot 接口（马上生效），离线直接改数据库（下次启动生效）。
 
-$PersonaPy   = 'D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\venv\Scripts\python.exe'
+$PersonaPy   = Join-Path $AstrInstance 'venv\Scripts\python.exe'
 $PersonaTool = 'D:\JiashuBot\bot_setup\tools\persona.py'
 $PersonaBackupDir = 'D:\JiashuBot\_backup\persona'
 

@@ -23,6 +23,7 @@ PLUGINS = os.path.join(os.path.dirname(HERE), "plugins")
 sys.path.insert(0, os.path.join(HERE, "stubs"))
 sys.path.insert(0, PLUGINS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(PLUGINS)))  # 源码里的 kaju_core
+from kaju_core import env as kaju_env
 DATA = tempfile.mkdtemp()
 os.environ["STUB_DATA"] = DATA
 
@@ -782,7 +783,7 @@ expect("视频切段：没时间的转写算开头", kd.watch_segments("", "一�
 if "--live-read" in sys.argv:
     from openai import AsyncOpenAI
 
-    core = r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core"
+    core = str(kaju_env.astrbot_core_dir())
     cfg = json.load(open(os.path.join(core, "data", "cmd_config.json"), encoding="utf-8-sig"))
     srcc = next(s for s in cfg["provider_sources"] if s["id"] == "deepseek_source")
     key = srcc.get("key") or srcc.get("api_key")
@@ -847,7 +848,7 @@ if "--live-read" in sys.argv:
 
 # ------------------------------------------------------------------ live
 if "--live" in sys.argv:
-    real = r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core\data\plugin_data"
+    real = str(kaju_env.astrbot_data_dir() / "plugin_data")
     live_dir = tempfile.mkdtemp()
     for name in ("astrbot_plugin_kaju_life", "astrbot_plugin_address_book", "astrbot_plugin_memory_weight"):
         src_dir = os.path.join(real, name)
@@ -856,7 +857,7 @@ if "--live" in sys.argv:
     os.environ["STUB_DATA"] = live_dir
     from openai import AsyncOpenAI
 
-    core = r"D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\core"
+    core = str(kaju_env.astrbot_core_dir())
     cfg = json.load(open(os.path.join(core, "data", "cmd_config.json"), encoding="utf-8-sig"))
     srcc = next(s for s in cfg["provider_sources"] if s["id"] == "deepseek_source")
     key = srcc.get("key") or srcc.get("api_key")

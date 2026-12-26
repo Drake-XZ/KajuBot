@@ -1,6 +1,6 @@
 """用真模型（deepseek-flash）把每晚的说说流程在过去几天的真实素材上走一遍，只打印，绝不发布。
 
-    <venv>\\Scripts\\python.exe -I D:\\JiashuBot\\bot_setup\\tests\\try_nightly_live.py [2026-11-05 ...]
+    <venv>\\Scripts\\python.exe -I D:\\JiashuBot\\bot_setup\\tools\\eval\\try_nightly_live.py [2026-11-05 ...]
 
 只读机器人的数据：先把要用的几个文件复制到临时目录，插件读的是副本。发布函数换成直接报错的假函数。
 不带日期 = 最近 4 天。每一天按当天 22:30 算（只用到那时为止的素材）。
@@ -15,15 +15,17 @@ import shutil
 import sys
 import tempfile
 import zoneinfo
+from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "stubs"))
-sys.path.insert(0, os.path.join(os.path.dirname(HERE), "plugins"))
-sys.path.insert(0, os.path.dirname(HERE))  # 源码里的 kaju_core
-CORE = r"C:\Users\<USER>\.astrbot_launcher\instances\<INSTANCE_UUID>\core"
+SETUP = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(SETUP), str(SETUP / "tests" / "stubs"), str(SETUP / "plugins")]
+from kaju_core import env
+
+CORE = str(env.astrbot_core_dir())
 PD = os.path.join(CORE, "data", "plugin_data")
 TMP = tempfile.mkdtemp(prefix="nightly_live_")
+os.environ.pop("KAJU_DATA", None)  # 让插件只访问临时副本
 os.environ["STUB_DATA"] = TMP
 
 for rel in ["astrbot_plugin_kaju_life/log", "astrbot_plugin_kaju_life/names.json", "astrbot_plugin_kaju_life/days.json",
@@ -43,7 +45,8 @@ from astrbot.api.star import Context  # noqa: E402
 qm = importlib.import_module("qzone_post.main")
 TZ = zoneinfo.ZoneInfo("Asia/Shanghai")
 
-cfg = json.load(open(os.path.join(CORE, "data", "cmd_config.json"), encoding="utf-8-sig"))
+with open(os.path.join(CORE, "data", "cmd_config.json"), encoding="utf-8-sig") as f:
+    cfg = json.load(f)
 src = next(s for s in cfg["provider_sources"] if s["id"] == "deepseek_source")
 key = src.get("key")
 ds = AsyncOpenAI(api_key=key[0] if isinstance(key, list) else key, base_url=src["api_base"], timeout=90)

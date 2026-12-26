@@ -42,7 +42,7 @@ Add-Type -AssemblyName System.Net.Http
 # ---------- 机器人开关：AstrBot + SnowLuma + 小号 QQ 全部由控制台管，不再跟着大号 QQ 走 ----------
 $Port      = 6185          # AstrBot 管理面板
 $WsPort    = 6199          # AstrBot 收 QQ 消息的端口（SnowLuma 反向 WebSocket 连进来；cmd_config 里的 ws_reverse_port）
-$ModelPort = 11435         # 便携 Ollama（local_vision\runtime.ps1 管）：记忆向量 bge-m3 + 看图后备 qwen3-vl（11-22 起本地写手删了）
+$ModelPort = 11435         # 便携 Ollama（local_vision\runtime.ps1 管）：记忆向量 bge-m3（11-22 起本地写手删了）
 $LumaPort  = 5099          # SnowLuma WebUI
 $ObPort    = 3000          # SnowLuma 给小号开的 OneBot HTTP（小号登录后才会开）
 $BotUin    = '555555555'
@@ -60,7 +60,25 @@ $BotQqAutoUpdate = $false
 $LumaDir   = 'D:\JiashuBot\SnowLuma'
 $LumaVbs   = Join-Path $LumaDir 'start-hidden.vbs'
 $LumaCfg   = Join-Path $LumaDir "config\onebot_$BotUin.json"
-$AstrVbs   = 'C:\Users\<USER>\.astrbot_launcher\instances\<INSTANCE_UUID>\core\start-hidden.vbs'
+function Resolve-AstrBotInstance {
+    if ($PanelConf.astrbot_instance_dir) { return [string]$PanelConf.astrbot_instance_dir }
+    $roots = @('D:\JiashuBot\AstrBot-Data\instances', (Join-Path $env:USERPROFILE '.astrbot_launcher\instances'))
+    foreach ($root in $roots) {
+        if ($PanelConf.instance_id) {
+            $candidate = Join-Path $root ([string]$PanelConf.instance_id)
+            if (Test-Path -LiteralPath (Join-Path $candidate 'core\data') -PathType Container) { return $candidate }
+            continue
+        }
+        $found = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'core\data') -PathType Container } |
+            Sort-Object Name | Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    throw '找不到 AstrBot 实例，请检查 accounts\panel.json 的 astrbot_instance_dir 或 instance_id'
+}
+$AstrInstance = Resolve-AstrBotInstance
+$env:ASTRBOT_INSTANCE_DIR = $AstrInstance
+$AstrVbs   = Join-Path $AstrInstance 'core\start-hidden.vbs'
 $VisionScript = 'D:\JiashuBot\local_vision\runtime.ps1'
 $LogFile   = 'D:\JiashuBot\QQ-Bot\toggle.log'
 $SkipFile  = Join-Path $BotDir '.skip-version'    # 升级后挂不上 SnowLuma 的版本记在这里，以后不再自动升到它
@@ -585,7 +603,7 @@ $PackId  = 'kaju_memes'
 $User    = 'astrbot'
 $Pass    = 'AstrBot555555555'
 if ($PanelConf -and $PanelConf.dashboard_password) { $Pass = [string]$PanelConf.dashboard_password }
-$DataDir = 'C:\Users\<USER>\.astrbot_launcher\instances\<INSTANCE_UUID>\core\data'
+$DataDir = Join-Path $AstrInstance 'core\data'
 $PackDir = Join-Path $DataDir 'plugin_data\meme_manager\packs\kaju_memes'
 
 $script:Token = $null
@@ -1704,7 +1722,7 @@ $r = if ($CatCreate) { New-MemeCategory $CatName $CatDesc } else { Set-MemeCateg
 
 # 「记忆星海」：tools\memsea.py 把佳树记得的东西（聊天记录、长期记忆、日记、此刻记着的事）画成一个能转的 3D 星图，
 # 单个网页文件，数据都在里面。只读数据，不改任何东西；机器人开没开都能用
-$SeaPy   = 'D:\JiashuBot\AstrBot-Data\instances\<INSTANCE_UUID>\venv\Scripts\python.exe'
+$SeaPy   = Join-Path $AstrInstance 'venv\Scripts\python.exe'
 $SeaTool = Join-Path $PSScriptRoot 'tools\memsea.py'
 $SeaBody = @'
 $ErrorActionPreference = 'Stop'
@@ -1741,7 +1759,7 @@ $script:SeaBusy = $false
 
 # ---------- 窗口 ----------
 # 2026-11-23 改版：上线 / 下线是主角（上面一整张大卡片），群聊和加表情包放下面两张小卡片；
-# 去掉了本地写手相关的说法（11-22 写手整条删了，本地模型只剩记忆向量 bge-m3 和看图后备 qwen3-vl）
+# 去掉了本地写手相关的说法（11-22 写手整条删了，本地模型只剩记忆向量 bge-m3）
 $form = New-Object System.Windows.Forms.Form
 $form.Text = $WindowTitle
 $form.AutoScaleMode = 'None'
@@ -1785,7 +1803,7 @@ $bSub.AutoEllipsis = $true
 $rKeys = @('她本人', '记忆模型', 'QQ 小号')
 $rTips = @(
     "AstrBot（127.0.0.1:$Port）：她本人，开着她才会说话",
-    "本地 Ollama（127.0.0.1:$ModelPort）：记忆向量 bge-m3 + 看图后备 qwen3-vl；没开她想不起以前的事",
+    "本地 Ollama（127.0.0.1:$ModelPort）：记忆向量 bge-m3；没开她想不起以前的事",
     "小号 $BotUin 经 SnowLuma 连进来；没连上不影响 B站 / 抖音私信，掉线看门狗每 3 分钟自动重连"
 )
 $chips = @()

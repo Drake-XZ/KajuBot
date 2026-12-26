@@ -127,11 +127,6 @@
         "description": "只读查询当前群的聊天记录",
         "default": true
       },
-      "replan_web_lookup": {
-        "type": "bool",
-        "description": "预留联网核实开关，本版本不访问网页",
-        "default": false
-      },
       "replyer_embed_timeout": {
         "type": "float",
         "description": "选例向量请求的超时秒数",

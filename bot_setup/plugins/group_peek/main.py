@@ -34,7 +34,7 @@ CAPTION_PROMPT = (
 )
 
 
-@register(PLUGIN_NAME, "dsh", "看群：私聊里也能翻看她所在群的最近聊天、替人去群里说话", "1.1.1")
+@register(PLUGIN_NAME, "dsh", "看群：私聊里也能翻看她所在群的最近聊天（peek_group_chat 工具 + 问到群里的事时自动看一眼）", "1.1.1")
 class GroupPeek(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)

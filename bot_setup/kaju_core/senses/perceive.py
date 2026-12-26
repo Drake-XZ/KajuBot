@@ -570,7 +570,14 @@ class Senses:
         size_mb = os.path.getsize(path) / 1024 / 1024
         if size_mb > float(cfg.get("video_max_mb", 200)):
             raise SkipVideo(f"视频太大（{size_mb:.0f}MB），佳树没打开看")
-        dur0, _ = await asyncio.to_thread(media.probe, path)
+        dur0, has_audio0 = await asyncio.to_thread(media.probe, path)
+        while len(self._watched) >= CACHE_MAX:
+            self._watched.pop(next(iter(self._watched)))
+        self._watched[key] = {"path": path, "title": title, "duration": dur0}
+        felt = await self._omni(path, "video", who, title, dur0) if has_audio0 or dur0 else None
+        if felt:
+            self.log.info(f"kaju_basics: 看完视频 {size_mb:.1f}MB（全模态，画面和声音一起），{time.time() - started:.1f}s：{felt[:120]}")
+            return felt
         long_video = bool(dur0 and dur0 > float(cfg.get("video_long_seconds", 120)))
         grid = max(1, min(4, int(cfg.get("video_grid_long" if long_video else "video_grid", 4 if long_video else 3))))
         if cfg.get("video_scene_sampling", False):
@@ -580,27 +587,28 @@ class Senses:
             frames, duration, has_audio = await asyncio.to_thread(media.grab_scene_frames, path, count)
         else:
             frames, duration, has_audio = await asyncio.to_thread(media.grab_frames, path, grid * grid)
-        while len(self._watched) >= CACHE_MAX:
-            self._watched.pop(next(iter(self._watched)))
-        self._watched[key] = {"path": path, "title": title, "duration": duration}
-        felt = await self._omni(path, "video", who, title, duration) if has_audio or duration else None
-        if felt:
-            self.log.info(f"kaju_basics: 看完视频 {size_mb:.1f}MB（全模态，画面和声音一起），{time.time() - started:.1f}s：{felt[:120]}")
-            return felt
-        listen = has_audio and cfg.get("video_transcribe", True)
-        max_audio = float(cfg.get("video_audio_seconds", 1800))
-        what = f"视频《{title}》里的音乐" if title else "一段视频里的音乐"
-        learner = self.learner()
-        window = float(cfg.get("video_progressive_window", 180))
-        along_on = bool(learner is not None and cfg.get("video_progressive", True) and duration
-                        and duration >= float(cfg.get("video_progressive_seconds", 240)))
-        caption, heard, tune = await asyncio.gather(
-            self._video_captions(frames, duration, who, title),
-            # 边看边想要按时间切：声音也切细一点，每段都标上时间
-            self._listen(path, who, max_audio, window if along_on else None) if listen else _empty_heard(),
-            self.hear_music(path, what, who) if listen_music and has_audio else _empty(),
-            return_exceptions=True,
-        )
+        try:
+            self._watched[key] = {"path": path, "title": title, "duration": duration}
+            listen = has_audio and cfg.get("video_transcribe", True)
+            max_audio = float(cfg.get("video_audio_seconds", 1800))
+            what = f"视频《{title}》里的音乐" if title else "一段视频里的音乐"
+            learner = self.learner()
+            window = float(cfg.get("video_progressive_window", 180))
+            along_on = bool(learner is not None and cfg.get("video_progressive", True) and duration
+                            and duration >= float(cfg.get("video_progressive_seconds", 240)))
+            caption, heard, tune = await asyncio.gather(
+                self._video_captions(frames, duration, who, title),
+                # 边看边想要按时间切：声音也切细一点，每段都标上时间
+                self._listen(path, who, max_audio, window if along_on else None) if listen else _empty_heard(),
+                self.hear_music(path, what, who) if listen_music and has_audio else _empty(),
+                return_exceptions=True,
+            )
+        finally:
+            for frame in frames:
+                try:
+                    frame[1].close()
+                except Exception:
+                    pass  # 测试替身可能没有 close
         if isinstance(caption, BaseException):
             raise caption
         if isinstance(tune, BaseException):
