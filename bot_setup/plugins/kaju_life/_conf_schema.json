@@ -97,5 +97,36 @@
         "default": 4.0
       }
     }
+  },
+  "chat_search": {
+    "type": "object",
+    "description": "当前会话聊天记录检索",
+    "items": {
+      "enable": {
+        "type": "bool",
+        "description": "允许按原话检索当前会话",
+        "default": true
+      },
+      "max_days": {
+        "type": "int",
+        "description": "最长回查天数",
+        "default": 90
+      },
+      "max_hits": {
+        "type": "int",
+        "description": "命中条数，最多 8",
+        "default": 8
+      },
+      "budget": {
+        "type": "int",
+        "description": "结果字数，最多 3000",
+        "default": 3000
+      }
+    }
+  },
+  "wave_1b": {
+    "type": "bool",
+    "description": "启用同会话原话检索和补发日志",
+    "default": true
   }
 }

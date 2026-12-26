@@ -30,6 +30,7 @@ import random
 import re
 import time
 import contextvars
+from copy import deepcopy
 import zoneinfo
 from collections import defaultdict, deque
 from kaju_core.slots import generate_slot, slot_model  # noqa: E402
@@ -39,7 +40,7 @@ from kaju_core.voice.respond import build_note as respond_note  # noqa: E402
 from kaju_core.voice.rhythm import NOTE as RHYTHM_NOTE  # noqa: E402
 from kaju_core.voice.rhythm import restyle  # noqa: E402
 from kaju_core.voice.routine import clean_reply, text_of  # noqa: E402
-from kaju_core.voice import records  # noqa: E402
+from kaju_core.voice import records, replan_verify  # noqa: E402
 from kaju_core.voice.rebuttal import build_note as rebuttal_note  # noqa: E402
 from kaju_core.voice.rebuttal import is_rebuttal, quoted_own  # noqa: E402
 
@@ -107,6 +108,7 @@ class StyleMind:
         self._rec = records.Recorder(self, os.path.join(folder, "rewrites"), self._tz)
         self._rec.install()
         # 会话 -> 她最近发过的 50 句（发之前查套路用，routine.py）；重启后第一次用时从重说记录里读回来
+        self._example_ids = defaultdict(lambda: deque(maxlen=3))
         self._sent: dict[str, deque] | None = None
 
     def _sent_of(self, umo: str) -> deque:
@@ -450,13 +452,22 @@ class StyleMind:
             end = next((i for i in range(len(recs) - 1, -1, -1)
                         if str(recs[i].get("u")) == sender and same(str(recs[i].get("x") or ""))), None)
         if end is not None:
+            hit = recs[end]
             # 连发合并（kaju_basics burst）：这一轮的话是他连着发的几条拼起来的，前面那几条也已经在这句里了，
             # 往回退到这一串的第一条，不然长前文里一条条出现一遍、最后一行又整串出现一遍（11-17 16:33 线上看到的）
             while end > 0 and str(recs[end - 1].get("u")) == sender and str(recs[end - 1].get("x") or "").strip() \
                     and str(recs[end - 1].get("x")).strip() in now:
                 end -= 1
-            return end, recs[end]
+            return end, hit
         return next((i + 1 for i in range(len(recs) - 1, -1, -1) if str(recs[i].get("u")) == sender), len(recs)), None
+
+    def _example_source(self, event, current, hit) -> dict:
+        ref = event.get_extra("_kaju_log_ref")
+        if (not hit or (ref and hit.get("i") != ref[1]) or str(hit.get("u")) != str(event.get_sender_id())
+                or (not ref and "有人戳了戳你" in current)):
+            hit = {}
+        caps = hit.get("cap") or event.get_extra("_kaju_pending_caps") or []
+        return {"text": current, "cap": deepcopy(caps), "q": deepcopy(hit.get("q"))}
 
     def _long_ctx(self, event: Turn, title_of, sender_title: str, current: str,
                   max_lines: int = longctx.MAX_LINES, max_chars: int = longctx.MAX_CHARS,
@@ -475,6 +486,8 @@ class StyleMind:
         end, hit = self._ctx_end(recs, event)
         now = dt.datetime.now(self._tz)
         day, hm = (hit.get("d"), hit.get("t")) if hit else (now.strftime("%Y-%m-%d"), now.strftime("%H:%M"))
+        if rich and hasattr(event, "set_extra"):
+            event.set_extra("_ks_rw_example_source", self._example_source(event, current, hit))
         if rich and hit:  # 这一句也带上引用 / @她 / 图片内容（引用从记录里拿，不用 current 后面拼的那段）
             current = longctx.marked({**hit, "x": (event.message_str or "").replace("\n", " / ")[:160]}, title_of, me)
         after = [r for r in recs[end + 1:] if str(r.get("u")) == "self"] if hit is not None else []
@@ -573,15 +586,31 @@ class StyleMind:
         end, hit = self._ctx_end(recs, event)
         if hit is None:
             return []
-        now = (event.message_str or "").strip()
+        # end 可能已退到合并消息的开头，只有实际命中行之后才是新消息。
+        start = next(i for i in range(end, len(recs)) if recs[i] is hit)
         out = []
-        for r in recs[end + 1:]:
+        for r in recs[start + 1:]:
             if str(r.get("u")) == "self":
                 break
             x = str(r.get("x") or "").strip()
-            if x and x not in now:
+            if x or r.get("cap") or r.get("q"):
                 out.append(r)
         return out
+
+    async def _verify_chat(self, event, intent):
+        result = replan_verify.VerificationResult("error", "", 0, intent.query)
+        if event.get_extra("_ks_verify_started") or not intent.query:
+            return result
+        event.set_extra("_ks_verify_started", True)
+        try:
+            life = self.body.find("search_chat_log_for")
+            if life is not None:
+                chat = f"g{event.get_group_id()}"
+                found = await asyncio.wait_for(life.search_chat_log_for(chat, intent.query, speaker=intent.speaker), 2)
+                result = replan_verify.VerificationResult(found.status, found.text, found.hits, intent.query)
+        except Exception as exc:  # 查不到时保留待处理 ID，重想仍可用原材料
+            self.log.info(f"kaju_style: 核实聊天记录失败 {type(exc).__name__}")
+        return result
 
     async def _replan(self, event: Turn, plan: dict) -> dict:
         """想的时候群里又来了消息：带上新来的几条让大脑重想一遍（rewrite.replan，默认开；一轮只重想一次）。
@@ -592,20 +621,39 @@ class StyleMind:
         if not cfg.get("replan", True) or not event.get_group_id():
             return plan
         req = event.get_extra("_ks_brain_req")
-        new = self._arrived_since(event)
+        seen_t = time.time()
+        new = deepcopy(self._arrived_since(event))
         if req is None or not new:
             return plan
-        seen_t = time.time()
+        ids = [replan_verify.message_id(r) for r in new]
+        lookup = cfg.get("replan_verify", True) and cfg.get("replan_chat_lookup", True)
+        batch = replan_verify.replan_batch(new) if lookup else new[-8:]
+        intent = replan_verify.verification_intent(batch, plan) if lookup else None
         title_of = lambda qq, name: self._address_of(qq, name) if qq else "身份不明"  # noqa: E731
         lines = [f"{r.get('t', '')} {title_of(str(r.get('u') or ''), str(r.get('n') or ''))}：{longctx._clean(longctx.marked(r, title_of, replyer.ME_LABEL))}".strip()
-                 for r in new[-8:]]
+                 for r in batch]
         extra = "".join(getattr(p, "text", "") or "" for p in (getattr(req, "extra_user_content_parts", None) or []))
         chime = event.get_extra("_chime_in") is True
-        if (chime and plan.get("回不回") == "回" and event.get_extra("_ks_how") == "插话"
+        if (chime and not intent and plan.get("回不回") == "回" and event.get_extra("_ks_how") == "插话"
                 and cfg.get("action_judge", True)):
             event.set_extra("_ks_chime_updates", lines)
             return plan
-        prompt = brain.replan_prompt((req.prompt or "") + extra, self._history_of(req), lines)
+        verify_note = ""
+        verified = []
+        # 先保留全部未处理 ID。只有成功解析了重想结果才能确认覆盖。
+        event.set_extra("_ks_replan_coverage", {
+            "processed_ids": [], "pending_ids": ids, "watermark": seen_t, "verified_ids": [],
+        })
+        pending = set(ids).difference(map(replan_verify.message_id, batch))
+        if intent:
+            required = {replan_verify.message_id(r) for r in batch if replan_verify.requests_check(r)}
+            result = await self._verify_chat(event, intent)
+            verify_note = json.dumps({"chat_verification": {**vars(result), "speaker": intent.speaker,
+                                                            "message_ids": intent.message_ids}}, ensure_ascii=False)
+            if result.status == "hit" and result.hits > 0:
+                verified = list(intent.message_ids)
+            pending.update(required.difference(verified))
+        prompt = brain.replan_prompt((req.prompt or "") + extra, self._history_of(req), lines, verify_note=verify_note)
         fallback = {**plan, "回不回": "不回", "局面": "群里来了新消息，插话重想没完成"} if chime else plan
         action = "撤掉插话" if chime else "用原来的指导"
         t0 = time.time()
@@ -625,13 +673,18 @@ class StyleMind:
             return fallback
         self.log.info(f"kaju_style: 想的时候又来了 {len(new)} 条，重想了一遍（{time.time() - t0:.0f}s）"
                       f"{again.get('回不回', '')} {again.get('局面', '')[:40]!r}")
-        short = [f"{title_of(str(r.get('u') or ''), str(r.get('n') or ''))}：{longctx._clean(longctx.marked(r, title_of, replyer.ME_LABEL))}" for r in new[-8:]]
+        short = [f"{title_of(str(r.get('u') or ''), str(r.get('n') or ''))}：{longctx._clean(longctx.marked(r, title_of, replyer.ME_LABEL))}" for r in batch]
         cur = _REPLYER_CTX.get()
         if cur:
             _REPLYER_CTX.set(list(cur) + lines)
         event.set_extra("_ks_replan_ctx", short)
-        uids = {str(r.get("u") or "") for r in new[-8:] if str(r.get("u") or "")}
-        if uids:
+        uids = {str(r.get("u") or "") for r in batch if str(r.get("u") or "")}
+        event.set_extra("_ks_replan_coverage", {
+            "processed_ids": [i for i in ids if i not in pending],
+            "pending_ids": [i for i in ids if i in pending],
+            "watermark": seen_t, "verified_ids": verified,
+        })
+        if uids and not pending:
             event.set_extra("_ks_replan_covered", (seen_t, uids))
         return again
 
@@ -697,6 +750,7 @@ class StyleMind:
             quoted = f"（引用{quote.group(1) or '身份不明'}：{quote.group(2).strip()[:80]}）" if quote else ""
             current = (event.message_str or "").replace("\n", " / ")[:160] + quoted
             ctx.append(f"{sender_title}：" + current)
+            event.set_extra("_ks_rw_example_source", self._example_source(event, current, None))
             event.set_extra("_ks_rw_ctx", ctx)
             event.set_extra("_ks_rw_title", sender_title)
             rcfg = self._sec("rewrite")
@@ -814,6 +868,8 @@ class StyleMind:
         new, info = await replyer.reply(kind or "私聊", title, list(rctx or ctx or []), plan, cfg,
                                         said=_SAID.get() or ((ctx or [""])[-1] if ctx else ""), log=self.log,
                                         ctx_lines=0 if rctx else 10, how=_HOW.get())
+        if (state := replyer.SELECTION.get()) is not None:
+            state.used_ids = tuple(info.get("example_ids", ()))
         info["底色"] = plan.get("底色", "")
         info["前文行数"] = len(rctx or (ctx or [])[-10:])
         self._rec.note("replyer", {**info, "text": new[:300]})
@@ -1105,6 +1161,7 @@ class StyleMind:
             why = ""  # 带链接 / 太长 / 中文少：以前直接发原稿，现在照样交给回复器
         if text and cfg.get("enable", False) and cfg.get("private", True) and not why:
             last = ""  # 回复器写出来、但核对没过的最后一遍
+            selection = replyer.SELECTION.set(replyer.SelectionState(source={"text": said}, titles=(title,)))
             try:
                 wtitle = "" if kind == "说说" else title
                 plan = await self._plan_from_draft(list(ctx or []), text, kind, wtitle)
@@ -1145,6 +1202,8 @@ class StyleMind:
                     text = last if self._guard_fail_mode() == "send_writer" else ""
                 else:
                     self.log.info(f"kaju_style: 主动的话没重说成（用原稿） {type(e).__name__}: {e}")
+            finally:
+                replyer.SELECTION.reset(selection)
         elif strict and text:
             text = ""  # 只剩 [SKIP]
         if text and split and self._sec("rhythm").get("enable", True):
@@ -1192,6 +1251,23 @@ class StyleMind:
                           used=event.get_extra("kaju_style_rewritten") is not None)
 
     async def _rewrite_reply(self, event: Turn, resp: Answer):
+        cfg = self._sec("rewrite")
+        umo = event.unified_msg_origin
+        window = max(1, replyer._number(cfg, "shape_window", 8))
+        recent = list(self._sent_of(umo))[-window:]
+        mine, names = self._titles(event)
+        titles = tuple(dict.fromkeys((*names, mine, event.get_extra("_ks_rw_title") or "", "兄长大人")))
+        state = replyer.SelectionState(
+            source=event.get_extra("_ks_rw_example_source"), titles=titles,
+            recent_shapes=tuple(routine.signature(text, titles=titles) for text in recent),
+            recent_ids=tuple(i for batch in self._example_ids[umo] for i in batch))
+        token = replyer.SELECTION.set(state)
+        try:
+            await self._rewrite_with_selection(event, resp, state, recent, window)
+        finally:
+            replyer.SELECTION.reset(token)
+
+    async def _rewrite_with_selection(self, event, resp, state, recent, window):
         """主模型这一轮当大脑：回来的 JSON 指导交给回复器写，核对没问题才换上。
         大脑没给出能用的指导 → 同一份材料再问它一遍（_rethink）；还不行，私聊说一句在忙、群里不说（11-21 兄长定）。
         只发回复器写的话（writer_only，默认，2026-11-13）：主模型回的东西本身从不发出去；核对几遍都没过按 guard_fail 处理。
@@ -1295,6 +1371,7 @@ class StyleMind:
             if busy:
                 self.log.warning(f"kaju_style: 大脑两遍都没给出指导，先说一句在忙 {busy[:40]!r}")
                 event.set_extra("kaju_style_busy", True)
+                event.set_extra("_ks_example_ids", state.used_ids)
                 resp.completion_text = busy
                 event.set_extra("kaju_style_rewritten", {"draft": draft, "new": busy})
                 return
@@ -1333,6 +1410,9 @@ class StyleMind:
         tries = self._tries()
         # 发之前查套路（routine.py）：off 不查 / log 只记不拦（默认）/ on 撞了再写一遍，两遍里挑撞得少的
         routine_mode = str(cfg.get("routine", "log") or "off")
+        shape_mode = cfg.get("shape_retry", "log")
+        held_rank = None
+        winner_ids = ()
         held = None  # 核对过了、但撞了套路的那一遍 (new, hits, attempt, t1)：再写的那遍不行就发它
         done = None  # 最后要发的那一遍
         flagged = None  # 只发回复器的话：核对没过、但总归是回复器写的最后一遍
@@ -1342,7 +1422,7 @@ class StyleMind:
             if self._optional_reply_expired(event):
                 self._hush(event, resp)
                 return
-            again = attempt + 1 < tries
+            again = attempt + 1 < tries and held is None
             if attempt:
                 if late > 0 and arrived and time.time() - arrived > late:
                     self.log.info("kaju_style: 来不及再写一次了" + ("" if held else fallback))
@@ -1389,14 +1469,30 @@ class StyleMind:
                     new = rewrite.strip_opener(new)
                     self.log.info(f"kaju_style: 开头「{op}」不合场合，去掉")
             hits = self._routine_hits(event, new, routine_mode) if routine_mode != "off" else []
-            if hits:
-                self.log.info(f"kaju_style: 撞了套路 {hits}"
-                              f"{'，再写一次' if routine_mode == 'on' and again and held is None else ''} {new[:40]!r}")
-            if hits and routine_mode == "on" and again and held is None:
+            risk = routine.shape_risk(new, recent, titles=state.titles, window=window,
+                                      streak_high=replyer._number(cfg, "shape_streak_high", 4),
+                                      density_high=replyer._number(cfg, "shape_density_high", 6))
+            if shape_mode != "off":
+                self._rec.note("shape", {**vars(risk), "mode": shape_mode, "attempt": attempt})
+            shape_retry = (shape_mode == "on" and risk.level == "high"
+                           and not event.get_extra("_chime_in") and _HOW.get() != "插话")
+            retry = again and (shape_retry or (hits and routine_mode == "on"))
+            if hits or shape_retry:
+                self.log.info(f"kaju_style: 套路 {hits} 结构 {risk.level}{'，再写一次' if retry else ''}")
+            lexical = any(h.startswith(("same:", "opener:")) for h in hits)
+            severity = {"none": 0, "low": 1, "medium": 2, "high": 3}[risk.level] if shape_mode == "on" else 0
+            rank = (clean_reply(new) in recent, lexical, severity,
+                    sum(not h.startswith(("same:", "opener:")) for h in hits), attempt)
+            if retry:
                 held = (new, hits, attempt, t1)
+                held_rank = rank
+                winner_ids = state.used_ids
+                state.exclude_ids = state.used_ids
+                state.recent_shapes += (routine.signature(new, titles=state.titles),)
                 continue
-            if held is None or len(hits) < len(held[1]):
+            if held is None or rank < held_rank:
                 done = (new, hits, attempt, t1)
+                winner_ids = state.used_ids
             break
         done = done or held
         if not done and flagged:
@@ -1405,6 +1501,7 @@ class StyleMind:
             repeated = "重复" in flagged_why
             if mode == "send_writer" and not (rewrite.relative_date_error(draft, flagged[0]) or guard_failed or repeated):
                 done = flagged
+                event.set_extra("_ks_guard_rejected", True)
                 self.log.info(f"kaju_style: 核对 {tries} 遍都没过，发最后一遍")
             elif not repeated:
                 done = await self._after_all_rejected(event, ctx, draft, flagged, flagged_why, title, kind, tries, mode,
@@ -1422,6 +1519,7 @@ class StyleMind:
         if self._optional_reply_expired(event):
             self._hush(event, resp)
             return
+        event.set_extra("_ks_example_ids", state.used_ids if event.get_extra("kaju_style_busy") else winner_ids)
         resp.completion_text = rewrite.with_tags(new, tags)
         ats = self._note_at(event, plan) if kind == "群聊" else []
         head = "".join(f"@{n} " for _, n in ats)  # 历史里也记上她 @ 了谁（下一轮大脑知道已经叫过了）
@@ -1458,9 +1556,23 @@ class StyleMind:
             return
         umo = event.unified_msg_origin
         reply = clean_reply(text)
-        if reply and not reply.startswith("[SKIP"):
-            self._replies[umo].append(reply)
-            self._sent_of(umo).append(reply)
+        if (reply and not getattr(event, "is_stopped", lambda: False)()
+                and not reply.startswith("[SKIP") and getattr(resp, "role", "") != "err"
+                and not event.get_extra("_ks_guard_rejected") and not event.get_extra("_ks_chime_expired")
+                and not event.get_extra("_ks_sent_recorded")):
+            ids = tuple(event.get_extra("_ks_example_ids") or ())
+
+            def commit():
+                self._example_ids[umo].append(ids)
+                self._replies[umo].append(reply)
+                self._sent_of(umo).append(reply)
+
+            event.set_extra("_ks_sent_recorded", True)
+            # after_reply 在装饰结果之前。插话插件提供发送回执时，等最后一次撤回判断结束。
+            if event.get_extra("_ks_wait_for_sent"):
+                event.set_extra("_ks_commit_sent", commit)
+            else:
+                commit()
 
     # ------------------------------------------------------------ 聊天节奏
     def _max_lines(self) -> int:

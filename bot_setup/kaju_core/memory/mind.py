@@ -52,6 +52,8 @@ memorix 自己的遗忘对所有记忆一视同仁（关系一律 30 天半衰�
 from __future__ import annotations
 
 from ..body import Answer, Request, Turn  # noqa: F401 — 只用在类型标注里
+from dataclasses import dataclass
+from . import carry, review
 import asyncio
 import datetime as dt
 import hashlib
@@ -120,6 +122,38 @@ SHELF_CARRY = (
 )
 
 
+@dataclass(frozen=True)
+class MemorixSnapshot:
+    ok: bool
+    docs: dict
+    para_rels: dict
+    rel_paras: dict
+    loaded_at: float
+
+
+def read_snapshot(path) -> MemorixSnapshot:
+    try:
+        con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            con.execute("BEGIN")
+            rows = con.execute("SELECT hash,content,source,created_at,event_time_start,event_time_end "
+                               "FROM paragraphs WHERE is_deleted=0").fetchall()
+            rels = con.execute("SELECT paragraph_hash,relation_hash FROM paragraph_relations").fetchall()
+        finally:
+            con.close()
+        docs = {h: dict(content=c or "", source=s or "", created=float(ca or 0),
+                        start=float(es or ca or 0), end=float(ee or es or ca or 0))
+                for h, c, s, ca, es, ee in rows}
+        pr, rp = defaultdict(list), defaultdict(list)
+        for ph, rh in rels:
+            if ph in docs:
+                pr[ph].append(rh)
+                rp[rh].append(ph)
+        return MemorixSnapshot(True, docs, dict(pr), dict(rp), time.time())
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        return MemorixSnapshot(False, {}, {}, {}, time.time())
+
+
 class MemoryMind:
     """MemoryWeight 的逻辑（AstrBot 外壳在 plugins\\memory_weight\\main.py；只认 self.body = kaju_core.body.Body）。"""
 
@@ -147,11 +181,21 @@ class MemoryMind:
         self._ndocs = 0
         self._last_credit: dict[str, float] = {}
         self._shelf_last: dict[str, dict] = {}     # 会话 → {"ids": 上次翻出来的珍藏, "t": 时间}（话题延续用）
+        self._snapshot_ok = None
+        self._carry = carry.CarryBuffer(ttl=float(self._cfg("carry.ttl_seconds", 480)))
+        self._sessions = {}
+        self._session_turns = {}
+        self._window_start = {}
         self.memo = working.WorkingMemo(self.body, lambda: self._cfg("working", {}) or {}, self._dir)
         self._task = asyncio.create_task(self._loop()) if self._cfg("enable", True) else None
 
     # ------------------------------------------------------------ config / state
     def _cfg(self, path: str, default=None):
+        if not self.config.get("wave_1b", True):
+            if path in ("working.structured", "review.enable", "review.corrections", "keepsake.expiry", "carry.enable"):
+                return False
+            if path == "review":
+                return {"enable": False, "corrections": False}
         cur = self.config
         for part in path.split("."):
             if not isinstance(cur, dict) or part not in cur:
@@ -240,6 +284,8 @@ class MemoryMind:
         parts.unregister(PLUGIN_NAME.removeprefix("astrbot_plugin_"), self)
         if self._task:
             self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        await self.memo.close()
         try:
             self._save()
         except Exception:  # noqa: BLE001
@@ -262,8 +308,17 @@ class MemoryMind:
                 stats["loops_stale"] = loops.tidy(self._state["loops"], now, self._today(now),
                                                   int(self._cfg("loops.stale_days", 7)),
                                                   undated_days=float(self._cfg("loops.undated_days", 14)))
-            self.load_memorix()
+            if not await self.load_memorix():
+                stats["snapshot_failed"] = 1
+                self.reindex()
+                self._save()
+                return stats
             stats["rated"] = await self.rate_paragraphs(now)
+            if not self._snapshot_ok:
+                stats["snapshot_failed"] = 1
+                self.reindex()
+                self._save()
+                return stats
             stats["impress"] = await self.build_impressions(now)
             stats.update(await self.maintain(now))
             self.reindex()
@@ -293,7 +348,7 @@ class MemoryMind:
                 if not CHAT_ID.match(chat):  # 网页聊天等不算
                     continue
                 try:
-                    r = {**r, "ts": rater.line_time(day, r.get("t", "00:00"), dsh, self._tz)}
+                    r = {**r, "ts": r.get("ts") or rater.line_time(day, r.get("t", "00:00"), dsh, self._tz)}
                 except ValueError:
                     continue
                 self._state["pending"].setdefault(chat, []).append(r)
@@ -342,8 +397,8 @@ class MemoryMind:
         before = "\n".join(rater.fmt_line(r, labels=labels) for r in self._state["tail"].get(chat, [])[-8:]) or "（无）"
         lines = "\n".join(rater.fmt_line(r, i + 1, labels) for i, r in enumerate(batch))
         qqs = {str(r.get("u")) for r in batch if r.get("u") not in (None, "", "self")}
-        known = [k for k in self._state["keepsakes"] if self._ks_live(k) and k["qq"] in qqs
-                 and (chat.startswith("p") or k["chat"] == chat)]
+        known = [k for k in self._state["keepsakes"] if self._active(k, batch[-1]["ts"]) and k["qq"] in qqs
+                 and k["chat"] == chat]
         known_text = "\n".join(f"{k['id'][:6]}: {self._who(k['qq'], k.get('name', ''))} - {k['memory']}" for k in known[-20:]) or "（无）"
         data = rater.parse_json(await self._slot_ask(  # 11-20：走“记忆”那一格（原来走主模型）
             rater.KEEP_SYSTEM, rater.KEEP_PROMPT.format(before=before, lines=lines, scale=rater.SCALE, known=known_text),
@@ -392,14 +447,22 @@ class MemoryMind:
         self.log.info(f"memory_weight: 铭记不再成立（{why}）{k['memory'][:40]}")
         return True
 
+    def _active(self, k, now):
+        enabled = self._cfg("keepsake.expiry", True)
+        if enabled and "expires_at" not in k:
+            k.update(review.classify_keepsake(k["memory"], k["quote"], k["chat"], k["created"], self._tz))
+        return review.keepsake_active(k, now, for_injection=enabled)
+
     def _add_keepsake(self, chat: str, r: dict, g: int, memory: str, quote: str) -> int:
         qq = str(r.get("u", ""))
+        expiry = review.classify_keepsake(memory, quote, chat, r["ts"], self._tz)
         for ks in self._state["keepsakes"]:
-            if ks["qq"] != qq:
+            if ks["qq"] != qq or ks.get("chat") != chat or not self._active(ks, r["ts"]):
                 continue
-            if ks.get("removed") or ks.get("superseded"):
+            if ks.get("kind", expiry["kind"]) != expiry["kind"]:
                 continue
             if weigh.overlap(ks["memory"], memory) >= 0.4 or weigh.overlap(ks["quote"], quote) >= 0.5:
+                ks.update(expiry)
                 ks["g"] = max(ks["g"], g)
                 if r["ts"] - ks.get("last_said", ks["created"]) > 3600:  # 过了一阵又郑重说了一遍 → 更牢
                     ks["said"] = ks.get("said", 1) + 1
@@ -410,40 +473,45 @@ class MemoryMind:
                 return 0
         kid = hashlib.sha1(f"{chat}|{qq}|{r['ts']}|{quote}".encode()).hexdigest()[:10]
         self._state["keepsakes"].append({
-            "id": kid, "qq": qq, "name": str(r.get("n", "")), "chat": chat, "memory": memory, "quote": quote,
+            **expiry, "id": kid, "qq": qq, "name": str(r.get("n", "")), "chat": chat, "memory": memory, "quote": quote,
             "g": g, "created": r["ts"], "last_said": r["ts"], "said": 1, "uses": 0, "last_used": None, "retired": False,
         })
         self.log.info(f"memory_weight: 新铭记（分量{g}）{memory} ——「{quote}」")
         return 1
 
     # ------------------------------------------------------------ 1b. memorix 段落打分量
-    def load_memorix(self) -> None:
-        path = self._mx_db()
-        if not os.path.exists(path):
-            self._docs, self._para_rels = {}, {}
-            return
-        try:
-            con = sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=5)
-            try:
-                rows = con.execute(
-                    "SELECT hash, content, source, created_at, event_time_start, event_time_end "
-                    "FROM paragraphs WHERE is_deleted = 0").fetchall()
-                rels = con.execute("SELECT paragraph_hash, relation_hash FROM paragraph_relations").fetchall()
-            finally:
-                con.close()
-        except sqlite3.Error as exc:
-            self.log.warning(f"memory_weight: 读 memorix 数据库失败: {exc}")
-            return
-        self._docs = {h: {"content": c or "", "source": s or "", "created": float(ca or 0),
-                          "start": float(es or ca or 0), "end": float(ee or es or ca or 0)}
-                      for h, c, s, ca, es, ee in rows}
-        pr: dict[str, list[str]] = defaultdict(list)
-        rp: dict[str, list[str]] = defaultdict(list)
-        for ph, rh in rels:
-            pr[ph].append(rh)
-            rp[rh].append(ph)
-        self._para_rels = dict(pr)
-        self._rel_paras = dict(rp)
+    async def load_memorix(self) -> bool:
+        snap = await asyncio.to_thread(read_snapshot, self._mx_db())
+        self._snapshot_ok = snap.ok
+        if snap.ok:
+            for h, d in snap.docs.items():
+                p = self._state["paras"].get(h, {})
+                if p.get("revision") == review.revision(d):
+                    d["chat"] = p.get("chat")
+            self._docs, self._para_rels, self._rel_paras = snap.docs, snap.para_rels, snap.rel_paras
+        else:
+            self.log.warning("memory_weight: 无法读取 Memorix，跳过本轮整理")
+        return snap.ok
+
+    def _source(self, d):
+        return review.resolve_source_chat(d["source"], [d.get("chat")])
+
+    def _allowed(self, h, chat="", guard=review.allow_recall):
+        d = self._docs.get(h)
+        if not d or not guard(self._state["paras"].get(h, {})):
+            return False
+        if not chat:
+            return True
+        source = self._source(d)
+        if d["source"].startswith(FORGETTABLE) or source:
+            return source == chat
+        return True
+
+    def _relation_allowed(self, prefix, chat="", guard=review.allow_recall):
+        matches = [r for r in self._rel_paras if r.startswith(prefix)]
+        if not matches:
+            return True  # 独立导入、没有关联段落的关系
+        return len(matches) == 1 and any(self._allowed(h, chat, guard) for h in self._rel_paras[matches[0]])
 
     def _emotion_at(self, chat_id: str, start: float, end: float) -> tuple[float, str]:
         """这段聊天当时她的情绪有多强（0~1）、是什么感觉：先看 kaju_heart 的判断，没有就看挑铭记时记下的气氛。"""
@@ -454,41 +522,46 @@ class MemoryMind:
         except (OSError, json.JSONDecodeError, AttributeError):
             events = []
         for ev in events:
-            if not isinstance(ev, dict) or str(ev.get("umo", "")).rsplit(":", 1)[-1] != chat_id:
+            if not isinstance(ev, dict) or not str(ev.get("umo", "")).endswith(
+                    (":GroupMessage:" if chat_id.startswith("g") else ":FriendMessage:") + chat_id[1:]):
                 continue
             if start - 600 <= float(ev.get("t", 0)) <= end + 600:
                 e = max(e, min(3, int(ev.get("i", 0) or 0)) / 3)
                 if ev.get("emo") and int(ev.get("i", 0) or 0) >= 1:
                     feels.append(str(ev["emo"]))
         for m in self._state["moods"]:
-            if m["chat"][1:] == chat_id and m["end"] >= start - 600 and m["start"] <= end + 600:
+            if m["chat"] == chat_id and m["end"] >= start - 600 and m["start"] <= end + 600:
                 e = max(e, int(m.get("level", 0)) / 3 * 0.6)
                 if not feels and m.get("mood"):
                     feels.append(m["mood"])
         return round(e, 2), "、".join(dict.fromkeys(feels))[:30]
 
-    def _context_lines(self, chat_id: str, start: float, end: float, limit: int = 10) -> list[dict]:
+    def _window(self, lo, hi, cache=None):
+        cache = {} if cache is None else cache
         folder = self._life_log_dir()
-        if not chat_id or not os.path.isdir(folder):
-            return []
         dsh = int(self._cfg("day_start_hour", 5))
-        lo, hi = start - 600, end + 600
-        out = []
-        d0 = dt.datetime.fromtimestamp(lo, self._tz).date() - dt.timedelta(days=1)
-        d1 = dt.datetime.fromtimestamp(hi, self._tz).date()
-        d = d0
-        while d <= d1:
-            day = d.isoformat()
-            for r in rater.read_log_lines(os.path.join(folder, day + ".jsonl")):
-                if r.get("c") not in (f"p{chat_id}", f"g{chat_id}"):
-                    continue
-                try:
-                    ts = rater.line_time(day, r.get("t", "00:00"), dsh, self._tz)
-                except ValueError:
-                    continue
-                if lo <= ts <= hi:
-                    out.append(r)
-            d += dt.timedelta(days=1)
+        day = dt.datetime.fromtimestamp(lo, self._tz).date() - dt.timedelta(days=1)
+        end = dt.datetime.fromtimestamp(hi, self._tz).date()
+        while day <= end:
+            key = day.isoformat()
+            if key not in cache:
+                cache[key] = []
+                for r in rater.read_log_lines(os.path.join(folder, key + ".jsonl")):
+                    try:
+                        r["ts"] = float(r.get("ts") or rater.line_time(key, r.get("t", "00:00"), dsh, self._tz))
+                    except (TypeError, ValueError):
+                        continue
+                    cache[key].append(r)
+            yield from (r for r in cache[key] if lo <= r["ts"] <= hi)
+            day += dt.timedelta(days=1)
+
+    def correction_rows(self, *, chat, start, end):
+        return review.correction_rows(self._window(start, end), chat=chat, start=start, end=end)
+
+    def _context_lines(self, chat_id: str, start: float, end: float, limit: int = 10) -> list[dict]:
+        if not CHAT_ID.fullmatch(chat_id):
+            return []
+        out = [r for r in self._window(start - 600, end + 600) if r.get("c") == chat_id]
         if len(out) > limit:  # 均匀挑，优先保留长一点的
             step = len(out) / limit
             out = [max(out[int(i * step):int((i + 1) * step)] or [out[-1]], key=lambda x: len(str(x.get("x", ""))))
@@ -497,24 +570,89 @@ class MemoryMind:
 
     def _mood_text(self, chat_id: str, start: float, end: float) -> str:
         moods = [m["mood"] for m in self._state["moods"]
-                 if m["chat"][1:] == chat_id and m["end"] >= start - 600 and m["start"] <= end + 600 and m["mood"]]
+                 if m["chat"] == chat_id and m["end"] >= start - 600 and m["start"] <= end + 600 and m["mood"]]
         return "、".join(dict.fromkeys(moods)) or "不清楚"
 
+    def _evidence(self, docs, now):
+        cache, result = {}, {}
+        for h, d in docs.items():
+            if not d["source"].startswith(RATED):
+                continue
+            end = d["end"]
+            rows = list(self._window(d["start"] - 60, min(now, end + 1800), cache))
+            original = [r for r in rows if r["ts"] <= end and r.get("u") != "self"]
+            chat = review.resolve_source_chat(d["source"], original)
+            if not CHAT_ID.fullmatch(rater.chat_of_source(d["source"])) and chat:
+                chat = review.resolve_source_chat(d["source"], rows)
+            words = review.content_words(d["content"]) if chat.startswith("g") else set()
+            supported = bool(words) and any(
+                r.get("c") == chat and review.content_words(r.get("x", "")) & words
+                for r in original)
+            result[h] = chat, supported, review.correction_evidence(d, rows, chat=chat, now=now)
+        return result
+
+    def _dispute(self, h, ids):
+        p = self._state["paras"].setdefault(h, {})
+        if not ids or not self._cfg("review.corrections", True):
+            return
+        if p.get("status") == "disputed" and set(ids).issubset(p.get("dispute_ids", [])):
+            return
+        p.update(status="disputed", dispute_ids=sorted(set(p.get("dispute_ids", [])) | set(ids)))
+        for session in list(self._sessions.values()):
+            if session.chat == self._source(self._docs[h]):
+                self.memo.invalidate_note(session.umo, cid=session.cid, reason="correction")
+
     async def rate_paragraphs(self, now: float) -> int:
-        paras = self._state["paras"]
-        todo = [h for h, d in self._docs.items()
-                if d["source"].startswith(RATED) and (h not in paras or paras[h].get("g") is None)]
+        if self._snapshot_ok is False:
+            return 0
+        paras, todo = self._state["paras"], []
+        cfg = self._cfg("review", {}) or {}
+        corrections = self._cfg("review.corrections", True)
+        for p in paras.values():
+            if p.get("dispute_ids"):
+                if corrections:
+                    p["status"] = "disputed"
+                elif p.get("status") == "disputed":
+                    p["status"] = "rated" if p.get("g") is not None else "cooling"
+        # 纠正窗口结束且版本未变的旧段落不反复读整库聊天日志。
+        pending = {h: d for h, d in self._docs.items()
+                   if paras.get(h, {}).get("evidence_revision") != review.revision(d)
+                   or paras[h].get("g") is None}
+        evidence = await asyncio.to_thread(self._evidence, pending, now)
+        for h, (chat, supported, ids) in evidence.items():
+            d = self._docs[h]
+            d["chat"] = chat
+            p = paras.setdefault(h, {})
+            rev = review.revision(d)
+            if p.get("revision", rev) != rev:
+                for key in ("rated", "fade", "frag", "gist", "feel", "dispute_ids", "forget_after", "evidence_revision"):
+                    p.pop(key, None)
+                p.update(g=None, status="cooling", attempts=0, retry_at=0)
+            if corrections and chat and now >= d["end"] + 1800:
+                p["evidence_revision"] = rev
+            p.setdefault("first_seen", now)
+            p.setdefault("uses", 0)
+            p.setdefault("g", None)
+            p.update(src=d["source"], chat=chat, revision=rev, created=d["created"] or p["first_seen"])
+            p["eligible_at"] = p["created"] + (float(cfg.get("cooling_seconds", 900)) if cfg.get("enable", True) else 0)
+            if supported and d["source"].startswith(FORGETTABLE):
+                p["forget_after"] = max(p.get("forget_after", 0), p["created"] + 30 * 86400)
+            self._dispute(h, ids)
+            p["status"] = review.eligibility(d, p, now, cfg)
+            if p["status"] == "ready":
+                todo.append(h)
         todo.sort(key=lambda h: self._docs[h]["created"])
         size, max_batches = 6, int(self._cfg("paragraph.max_batches_per_round", 4))
         done = 0
         labels = self.labels()
         for b in range(0, min(len(todo), size * max_batches), size):
             batch = todo[b:b + size]
+            revisions = {h: paras[h]["revision"] for h in batch}
             items = []
             for j, h in enumerate(batch, 1):
                 d = self._docs[h]
-                cid = rater.chat_of_source(d["source"])
-                ctx = self._context_lines(cid, d["start"], d["end"])
+                cid = self._source(d)
+                ctx = await asyncio.to_thread(self._context_lines, cid, d["start"], d["end"])
                 ctx_text = "\n".join(rater.fmt_line(r, labels=labels) for r in ctx) or "（找不到）"
                 items.append(f"【记录 {j}】{d['content'][:300]}\n当时的聊天：\n{ctx_text}\n当时的气氛：{self._mood_text(cid, d['start'], d['end'])}")
             try:
@@ -523,35 +661,53 @@ class MemoryMind:
                     "rate.provider_id"))
             except Exception as exc:  # noqa: BLE001
                 self.log.warning(f"memory_weight: 给记忆打分量失败: {exc}")
-                break
+                data = None
             scores = {}
-            for s in (data or {}).get("scores") or []:
-                if isinstance(s, dict):
+            returned = (data or {}).get("scores")
+            for score in returned if isinstance(returned, list) else []:
+                if isinstance(score, dict) and str(score.get("g")) in ("0", "1", "2", "3"):
                     try:
-                        scores[int(s.get("id"))] = rater.clamp_g(s.get("g"), 1)
-                    except (TypeError, ValueError):
+                        scores[int(score["id"])] = int(score["g"])
+                    except (TypeError, KeyError, ValueError):
                         pass
-            if not scores:
-                self.log.warning("memory_weight: 打分量的回复解析不了，下次再试")
-                break
+            checked = await asyncio.to_thread(self._evidence, {h: self._docs[h] for h in batch if h in self._docs},
+                                              max(now, time.time()))
+            fresh = None
+            if self._snapshot_ok:
+                fresh = await asyncio.to_thread(read_snapshot, self._mx_db())
+                if not fresh.ok:
+                    self._snapshot_ok = False
+                    return 0
             for j, h in enumerate(batch, 1):
-                d = self._docs[h]
-                g = max(scores.get(j, 1), self._keepsake_gravity_near(d))
-                old = paras.get(h, {})
-                e, feel = self._emotion_at(rater.chat_of_source(d["source"]), d["start"], d["end"])
-                paras[h] = {"g": g, "src": d["source"], "created": d["created"] or now,
-                            "uses": old.get("uses", 0), "last_used": old.get("last_used"), "prot": old.get("prot", 0),
-                            "rated": now, "e": e, "feel0": feel}
+                p, d = paras.get(h), self._docs.get(h)
+                if not d or not p or p.get("revision") != revisions[h] or review.revision(d) != revisions[h]:
+                    continue
+                if fresh and (h not in fresh.docs or review.revision(fresh.docs[h]) != revisions[h]):
+                    self._docs.pop(h, None)
+                    continue
+                if checked[h][0] != d["chat"]:
+                    d["chat"] = p["chat"] = checked[h][0]
+                    continue
+                self._dispute(h, checked[h][2])
+                if p["status"] != "ready" or p.get("g") is not None:
+                    continue
+                if j not in scores:
+                    attempts = p.get("attempts", 0) + 1
+                    p.update(attempts=attempts, retry_at=now + 60 * 2 ** min(6, attempts - 1), status="cooling")
+                    continue
+                g = max(scores[j], self._keepsake_gravity_near(d, now))
+                e, feel = self._emotion_at(self._source(d), d["start"], d["end"])
+                p.update(g=g, rated=now, e=e, feel0=feel, status="rated", attempts=0, retry_at=0)
                 done += 1
         return done
 
-    def _keepsake_gravity_near(self, d: dict) -> int:
-        cid = rater.chat_of_source(d["source"])
-        g = 0
-        for ks in self._state["keepsakes"]:
-            if ks["chat"][1:] == cid and d["start"] - 1800 <= ks["created"] <= d["end"] + 1800:
-                g = max(g, ks["g"])
-        return g
+    def _keepsake_gravity_near(self, d: dict, now=None) -> int:
+        chat = self._source(d)
+        words = review.content_words(d["content"])
+        return max((k["g"] for k in self._state["keepsakes"]
+                    if k["chat"] == chat and self._active(k, now or time.time())
+                    and d["start"] - 1800 <= k["created"] <= d["end"] + 1800
+                    and words & review.content_words(k["memory"] + " " + k["quote"])), default=0)
 
     # ------------------------------------------------------------ 3. 遗忘曲线
     async def maintain(self, now: float) -> dict:
@@ -561,7 +717,15 @@ class MemoryMind:
         max_forget = int(self._cfg("forget.max_per_round", 5))
         forget_on = bool(self._cfg("forget.enable", True))
         mx = self._memorix()
+        if self._snapshot_ok is False:
+            return dict(protected=0, forgotten=0, faded=0)
         protected = forgotten = faded = 0
+        attempted, ledger = set(), {}
+        for entry in self._state["paras"].values():
+            for rel, until in entry.get("rel_prot", {}).items():
+                ledger[rel] = max(ledger.get(rel, 0), until)
+        cap = float(self._cfg("review.initial_protect_days", 7))
+        governed = self._cfg("review.enable", True)
         paras = self._state["paras"]
         fade_on = bool(self._cfg("fade.enable", True))
         max_fade = int(self._cfg("fade.max_per_round", 3))
@@ -570,25 +734,35 @@ class MemoryMind:
         for h in list(paras):
             p = paras[h]
             if h not in self._docs:
-                if self._docs:  # memorix 那边已经没有了（被删 / 合并）
+                if self._snapshot_ok:
                     paras.pop(h)
                 continue
-            if p.get("g") is None:
+            if not review.allow_protect(p):
                 continue
             r = weigh.retention(p, now, table)
-            if (p["g"] >= 2 or p.get("uses", 0) >= 1) and mx is not None and protected < 60:
-                life = weigh.days_until(p, now, threshold, table)
-                until = now + min(life, 365.0) * 86400
-                if p.get("prot", 0) < now + 7 * 86400 and until - p.get("prot", 0) > 86400:
-                    for rel in self._para_rels.get(h, [])[:20]:
-                        try:
-                            await mx.memory_service.protect(scope_key=self._scope(), query_or_hash=rel,
-                                                            hours=(until - now) / 3600)
-                        except Exception as exc:  # noqa: BLE001
-                            self.log.debug(f"memory_weight: 保护关系失败 {rel[:8]}: {exc}")
-                    p["prot"] = until
-                    protected += 1
-            if (forget_on and mx is not None and forgotten < max_forget and p["g"] <= 1
+            if (p["g"] >= 2 or p.get("uses", 0) >= 1) and mx is not None:
+                life = min(weigh.days_until(p, now, threshold, table), 365.0)
+                for rel in self._para_rels.get(h, []):
+                    if len(attempted) >= 60 or not review.allow_protect(p):
+                        break
+                    prior = ledger.get(rel, 0)
+                    days = min(life, cap) if governed and not prior and p["src"].startswith(FORGETTABLE) else life
+                    window = min(7, max(0, cap / 4)) if governed else 7
+                    if rel in attempted or (prior and prior > now + window * 86400) or now + days * 86400 <= prior or days <= 0:
+                        continue
+                    attempted.add(rel)
+                    try:
+                        res = await mx.memory_service.protect(scope_key=self._scope(), query_or_hash=rel,
+                                                              hours=days * 24)
+                    except Exception as exc:
+                        self.log.debug(f"memory_weight: 保护关系失败 {rel[:8]}: {exc}")
+                        continue
+                    if isinstance(res, dict) and res.get("success") is True and res.get("count", 1):
+                        ledger[rel] = float(res.get("protected_until") or now + days * 86400)
+                        p.setdefault("rel_prot", {})[rel] = ledger[rel]
+                        protected += 1
+            if (forget_on and mx is not None and forgotten < max_forget and review.allow_protect(p)
+                    and (not governed or now >= p.get("forget_after", 0)) and p["g"] <= 1
                     and p["src"].startswith(FORGETTABLE) and r < threshold and now - p["created"] >= min_age):
                 try:
                     res = await mx.admin_service.delete_admin(scope_key=self._scope(), action="execute",
@@ -634,7 +808,7 @@ class MemoryMind:
         for h, p in paras.items():
             if p.get("g") is not None and "e" not in p and h in self._docs:
                 d = self._docs[h]
-                p["e"], p["feel0"] = self._emotion_at(rater.chat_of_source(d["source"]), d["start"], d["end"])
+                p["e"], p["feel0"] = self._emotion_at(self._source(d), d["start"], d["end"])
         day = dt.datetime.fromtimestamp(now, self._tz).date().isoformat()
         if self._state.get("interf_day") == day or not self._kw:
             return
@@ -702,9 +876,10 @@ class MemoryMind:
         except (FileNotFoundError, json.JSONDecodeError, AttributeError):
             pass
         paras = self._state["paras"]
-        docs = {f"p:{h}": (fade.shown(paras[h])[0] if h in paras else "") or d["content"] for h, d in self._docs.items()}
+        docs = {f"p:{h}": (fade.shown(paras[h])[0] if h in paras else "") or d["content"] for h, d in self._docs.items()
+                if self._allowed(h)}
         docs.update({f"k:{ks['id']}": ks["memory"] + " " + ks["quote"]
-                     for ks in self._state["keepsakes"] if self._ks_live(ks)})
+                     for ks in self._state["keepsakes"] if self._active(ks, time.time())})
         self._kw = {i: weigh.keywords(t) for i, t in docs.items()}
         df = weigh.doc_freq(list(self._kw.values()))
         self._df, self._ndocs = df, len(docs)
@@ -943,16 +1118,14 @@ class MemoryMind:
         self.log.info(f"memory_weight: 给她看未了的事 {'；'.join(lp['what'] for lp in items)}")
 
     def _chat(self, event: Turn) -> str:
-        gid = str(event.get_group_id() or "")
-        return f"g{gid}" if gid else f"p{event.get_sender_id()}"
+        return review.chat_key(event.get_group_id(), event.get_sender_id())
 
     def keepsakes_for(self, event: Turn, now: float | None = None) -> list[dict]:
         now = now or time.time()
         sid, chat = str(event.get_sender_id() or ""), self._chat(event)
-        private = chat.startswith("p")
         table = self._half_life()
         items = [k for k in self._state["keepsakes"]
-                 if self._ks_live(k) and k["qq"] == sid and (private or k["chat"] == chat)]
+                 if self._active(k, now) and k["qq"] == sid and k["chat"] == chat]
         items.sort(key=lambda k: (-k["g"], -weigh.retention(k, now, table)))
         return items[: int(self._cfg("keepsake.max_inject", 4))]
 
@@ -970,10 +1143,8 @@ class MemoryMind:
         event.set_extra("memory_weight_keepsakes", [k["id"] for k in items])
 
     def _resolve12(self, h12: str) -> str:
-        for h in self._docs:
-            if h.startswith(h12):
-                return h
-        return ""
+        matches = [h for h in self._docs if h.startswith(h12)]
+        return matches[0] if len(matches) == 1 else ""
 
     async def collect_offered(self, event: Turn, req: Request):
         if not self._cfg("enable", True):
@@ -987,8 +1158,11 @@ class MemoryMind:
             labels, swaps, drops = {}, {}, set()
             fade_on = self._cfg("fade.enable", True)
             for hit in weigh.parse_hits(text):
-                full = self._resolve12(hit["hash12"])
+                full = self._resolve12(hit["hash12"]) if hit["type"] != "relation" else ""
                 if full:
+                    if not self._allowed(full, self._chat(event)):
+                        drops.add(hit["line"])
+                        continue
                     p = self._state["paras"].get(full)
                     faded_text, fade_label = fade.shown(p) if p and fade_on else ("", "")
                     offered.append({"id": f"p:{full}", "text": faded_text or self._docs[full]["content"]})
@@ -1005,10 +1179,15 @@ class MemoryMind:
                         if notes:
                             labels[hit["line"]] = "；".join(notes)
                 elif hit["type"] == "relation":
+                    if not self._relation_allowed(hit["hash12"], self._chat(event)):
+                        drops.add(hit["line"])
+                        continue
                     if fade_on and self.faded_rel(hit["hash12"]):
                         drops.add(hit["line"])  # 只来自褪了色的记忆的细节，已经想不起来了
                         continue
                     offered.append({"id": f"r:{hit['hash12']}", "text": hit["content"]})
+                elif hit["type"] == "paragraph":
+                    drops.add(hit["line"])
             if not self._cfg("annotate_hits", True):  # 褪色的标注一定要留：不然她会把片段当成全部
                 labels = {i: lab for i, lab in labels.items() if i in swaps}
             if labels or swaps or drops:
@@ -1037,7 +1216,7 @@ class MemoryMind:
         best = None
         for h, d in self._docs.items():
             p = self._state["paras"].get(h)
-            if (not p or p.get("g") is None or h in skip or rater.chat_of_source(d["source"]) != chat_id
+            if (not p or p.get("g") is None or h in skip or self._source(d) != chat_id or not review.allow_recall(p)
                     or not d["source"].startswith(fade.FADEABLE) or now - d["created"] < min_age
                     or now - float(self._state["cue_last"].get(h, 0)) < cool):
                 continue
@@ -1065,19 +1244,19 @@ class MemoryMind:
                                when=cue.when_words((now - d["created"]) / 86400)), text
 
     async def cue_recall(self, event: Turn, req: Request):
-        if not self._cfg("enable", True) or not self._cfg("cue.enable", True):
+        if not self._cfg("enable", True) or not self._cfg("cue.enable", True) or not self._chat(event):
             return
         text = event.get_message_str() if hasattr(event, "get_message_str") else event.message_str
         chat, now = self._chat(event), time.time()
         if not text or now - float(self._state["cue_chat"].get(chat, 0)) < float(self._cfg("cue.chat_cooldown_minutes", 30)) * 60:
             return
         offered = event.get_extra("memory_weight_offered", []) or []
-        hit = self.find_cue(chat[1:], text, now, {o["id"][2:] for o in offered if o["id"].startswith("p:")})
+        hit = self.find_cue(chat, text, now, {o["id"][2:] for o in offered if o["id"].startswith("p:")})
         if not hit:
             return
         note, shown_text = self.cue_note(hit, now)
         req.system_prompt = (req.system_prompt or "") + "\n\n" + note
-        event.set_extra("memory_weight_offered", offered + [{"id": f"p:{hit['hash']}", "text": shown_text}])
+        event.set_extra("memory_weight_offered", offered + [{"id": f"p:{hit['hash']}", "text": shown_text, "terms": hit["terms"]}])
         self._state["cue_last"][hit["hash"]] = now
         self._state["cue_chat"][chat] = now
         self.log.info(f"memory_weight: 触景生情（{'、'.join(hit['terms'])}，线索{hit['cue']}，可检索性{hit['r']}）→ {shown_text[:50]}")
@@ -1104,8 +1283,12 @@ class MemoryMind:
         if not self._cfg("enable", True):
             return
         reply = MEME_TAG.sub("", getattr(resp, "completion_text", "") or "").strip()
-        if not reply or "[SKIP]" in reply.upper():
+        if not reply or "[SKIP]" in reply.upper() or getattr(resp, "tools_call_name", None):
             return
+        if "[DONE]" in reply.upper():
+            return
+        event.set_extra("memory_weight_reply", reply)
+        self.commit_carry(event, time.monotonic())
         credited = self.credit_usage(event, reply)
         if credited:
             asyncio.create_task(self._reinforce_memorix(credited))
@@ -1296,7 +1479,7 @@ class MemoryMind:
         await asyncio.sleep(wait)  # 他可能紧接着说"这个你好好看看"；心情插件的判断也在这期间出来
         feeling = self._heart_feeling(job["qq"], job["t"] - 5)
         feel_text = f"{feeling['emo']}（{['没什么感觉', '有一点', '明显', '很强烈'][min(3, int(feeling['i']))]}）" if feeling else ""
-        chat_id = job["chat"][1:]
+        chat_id = job["chat"]
         ctx = [r for r in self._context_lines(chat_id, job["t"] - 300, job["t"] + wait, limit=12)]
         context = "\n".join(f"{'佳树' if r.get('u') == 'self' else self._who(str(r.get('u')), r.get('n', ''))}："
                             f"{str(r.get('x', ''))[:120]}" for r in ctx)
@@ -1379,10 +1562,20 @@ class MemoryMind:
                     cands.setdefault(i, "")
         cooldown = float(self._cfg("usage.cooldown_minutes", 30)) * 60
         credited = []
+        excluded = set(event.get_extra("memory_weight_no_credit", []) or [])
+        chat = self._chat(event)
         for i, text in cands.items():
+            if i in excluded or i[2:] in excluded:
+                continue
+            if i.startswith("k:") and i not in visible:
+                continue
+            if i.startswith("p:") and not self._allowed(i[2:], chat, review.allow_credit):
+                continue
+            if i.startswith("r:") and not self._relation_allowed(i[2:], chat, review.allow_credit):
+                continue
             kw = self._kw.get(i) or weigh.keywords(text)
             hits = weigh.used_terms(kw, reply_kw, echo_kw, self._common)
-            if not hits or now - self._last_credit.get(i, 0) < cooldown:
+            if not hits or (i in self._last_credit and now - self._last_credit[i] < cooldown):
                 continue
             self._last_credit[i] = now
             item = None
@@ -1413,24 +1606,153 @@ class MemoryMind:
             return
         rels: list[str] = []
         for i in ids:
-            if i.startswith("p:"):
+            if i.startswith("p:") and self._allowed(i[2:], guard=review.allow_credit):
                 rels += self._para_rels.get(i[2:], [])[:5]
             elif i.startswith("r:"):
                 rels.append(i[2:])
         for rel in list(dict.fromkeys(rels))[:10]:
+            if not self._relation_allowed(rel, guard=review.allow_credit):
+                continue
             try:
                 await mx.memory_service.reinforce(scope_key=self._scope(), query_or_hash=rel)
             except Exception as exc:  # noqa: BLE001
                 self.log.debug(f"memory_weight: 加强关系失败 {rel[:8]}: {exc}")
 
     # ------------------------------------------------------------ 5. 工作记忆（working.py）
+    async def freeze_turn(self, event):
+        if not self._cfg("enable", True):
+            return
+        umo, chat = event.unified_msg_origin, self._chat(event)
+        if not chat:
+            return
+        cid = await self.body.conversation_id(umo)
+        session = review.SessionKey(umo, chat, cid)
+        previous = self._sessions.get(umo)
+        old_cid = previous.cid if previous else self.memo.saved_cid(umo)
+        reset = bool(old_cid and cid and old_cid != cid)
+        if reset:
+            self.memo.invalidate_note(umo, cid=old_cid, reason="reset")
+        self._sessions[umo] = session
+        mid = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
+        life = self.body.find("search_chat_log_for")
+        rows = []
+        if life and chat:
+            rows = [r for r in life.diary.recent(chat, 64) if r.get("c") == chat]
+        if mid:
+            stop = next((i for i, r in enumerate(rows) if r.get("mid") == mid), None)
+            if stop is not None:
+                rows = rows[:stop + 1]
+            elif any(r.get("mid") for r in rows):
+                rows = []  # 本轮锚点已不在窗口内，不能把后来到达的消息记到本轮。
+        text = event.get_message_str() if hasattr(event, "get_message_str") else event.message_str
+        sid = str(event.get_sender_id())
+        if (not rows or rows[-1].get("u") != sid or (mid and rows[-1].get("mid") != mid)
+                or (not mid and rows[-1].get("x") != (text or "")[:300])):
+            rows.append(dict(c=chat, u=sid, n=event.get_sender_name(), x=text, mid=mid))
+        current = rows[-1]
+        if reset:
+            self._window_start[umo] = current.get("ts") or time.time()
+        if umo in self._window_start:
+            rows = [r for r in rows[:-1] if r.get("ts", 0) >= self._window_start[umo]] + [current]
+        if text and review.CORRECTION.search(text) and self._cfg("review.corrections", True):
+            now = time.time()
+            hit = False
+            for h, d in self._docs.items():
+                if self._source(d) != chat or d["end"] < now - 1800:
+                    continue
+                ids = review.correction_evidence(d, [dict(current, ts=now)], chat=chat, now=now)
+                if ids:
+                    self._dispute(h, ids)
+                    hit = True
+            if not hit and (review.ATTRIBUTION.search(text) or current.get("q") or current.get("am")):
+                self.memo.invalidate_note(umo, cid=cid, reason="correction")
+        tid = mid or os.urandom(8).hex()
+        self._session_turns[umo] = tid
+        event.set_extra("memory_weight_turn", (session, tid, self.memo.epoch(umo), tuple(rows)))
+
+    def commit_carry(self, event, now):
+        turn = event.get_extra("memory_weight_turn")
+        if not turn or not self._cfg("carry.enable", True):
+            return
+        session, tid, epoch, rows = turn
+        if (self._session_turns.get(session.umo) != tid or self.memo.epoch(session.umo) != epoch
+                or not review.same_session(session, self._sessions.get(session.umo))):
+            return
+        refs = []
+        for item in event.get_extra("memory_weight_offered", []) or []:
+            h = item["id"][2:]
+            if not item["id"].startswith("p:") or not self._allowed(h, session.chat):
+                continue
+            if self._source(self._docs[h]) != session.chat:
+                continue
+            terms = tuple(item.get("terms") or ())
+            if any(ref.paragraph_id == h for ref in refs):
+                continue
+            refs.append(carry.CarryRef(h, terms, carry.digest(item["text"]) if terms else ""))
+        anchor = rows[-1].get("i", "") if rows else ""
+        reply = event.get_extra("memory_weight_reply", "")
+        self._carry.add(carry.CarryFrame(session, str(event.get_sender_id()), tuple(refs[:2]), now,
+                                         carry.digest(reply[:80]), tid, anchor))
+
+    async def carry_recall(self, event, req):
+        turn = event.get_extra("memory_weight_turn")
+        if not turn or not self._cfg("carry.enable", True):
+            return
+        session, _, _, rows = turn
+        frame = self._carry.latest(session)
+        if not frame or not frame.refs or await self.body.conversation_id(session.umo) != session.cid:
+            return
+        sender = str(event.get_sender_id())
+        q = rows[-1].get("q") or {}
+        quoted = q.get("u") == "self" and q.get("x") and carry.digest(q["x"]) == frame.reply_hash
+        start = next((i for i, r in enumerate(rows) if frame.anchor and r.get("i") == frame.anchor), -1)
+        others = sum(r.get("u") not in ("self", sender) and bool(r.get("x")) for r in rows[start+1:-1])
+        if start < 0 and frame.anchor:
+            others = 13
+        decision = carry.decide_carry(frame, session=session, sender=sender, text=event.message_str,
+                                      others=others, quoted=quoted)
+        if not decision.refs:
+            return
+        fresh = await asyncio.to_thread(read_snapshot, self._mx_db())
+        if (not fresh.ok or await self.body.conversation_id(session.umo) != session.cid
+                or not review.same_session(session, self._sessions.get(session.umo))):
+            return
+        seen = {o["id"] for o in event.get_extra("memory_weight_offered", [])}
+        lines, excluded = [], []
+        for ref in decision.refs:
+            h = ref.paragraph_id
+            if f"p:{h}" in seen or h not in fresh.docs or not self._allowed(h, session.chat):
+                continue
+            d = self._docs[h]
+            if review.revision(d) != review.revision(fresh.docs[h]) or self._source(d) != session.chat:
+                continue
+            p = self._state["paras"].get(h, {})
+            shown = fade.shown(p)[0] or d["content"]
+            if ref.terms:
+                shown = self.cue_note({"hash": h, "terms": ref.terms}, time.time())[1]
+                if carry.digest(shown) != ref.fragment_hash:
+                    continue
+            if len("\n".join(lines + [shown])) <= min(600, int(self._cfg("carry.chars", 600))):
+                lines.append(shown)
+                excluded.append(f"p:{h}")
+        if lines:
+            req.system_prompt = (req.system_prompt or "") + "\n\n" + "\n".join(lines)
+            event.set_extra("memory_weight_no_credit", excluded)
+
     async def inject_memo(self, event: Turn, req: Request):
         note = await self.memo.note_for(event.unified_msg_origin)
         if note:
             req.system_prompt = (req.system_prompt or "") + note
 
     async def update_memo(self, event: Turn, run_context, response: Answer):
-        self.memo.on_done(event.unified_msg_origin, run_context)
+        turn = event.get_extra("memory_weight_turn")
+        if turn and getattr(response, "completion_text", "") and not getattr(response, "tools_call_name", None):
+            session, tid, epoch, rows = turn
+            if self._session_turns.get(session.umo) != tid:
+                return
+            frozen = rows if session.chat.startswith("g") and self._cfg("working.structured", True) else None
+            self.memo.on_done(session.umo, run_context, session, tid, getattr(response, "completion_text", "") or "",
+                              rows=frozen, epoch=epoch)
 
     async def show_memo(self, event: Turn):
         """查看这个会话当前的工作记忆备忘"""
@@ -1505,13 +1827,14 @@ class MemoryMind:
         by_g = {g: sum(1 for p in paras if p["g"] == g) for g in range(4)}
 
         def left(p):  # 还有几天会忘（至少要记满 min_age）
-            return max(weigh.days_until(p, now, threshold, table), (p["created"] + min_age - now) / 86400)
+            earliest = p.get("forget_after", 0) if self._cfg("review.enable", True) else 0
+            return max(weigh.days_until(p, now, threshold, table), (max(earliest, p["created"] + min_age) - now) / 86400)
 
         fading = sorted((h for h, p in rated.items() if p["g"] <= 1 and p["src"].startswith(FORGETTABLE)),
                         key=lambda h: left(rated[h]))
         soon = [f"  约 {left(rated[h]):.0f} 天后：{self._docs.get(h, {}).get('content', '')[:40]}" for h in fading[:3]]
         ks = [k for k in ks if not k.get("removed")]
-        active = [k for k in ks if not k.get("retired")]
+        active = [k for k in ks if self._active(k, now)]
         return (f"记忆轻重\n铭记 {len(active)} 条（淡了的 {len(ks) - len(active)} 条）\n"
                 f"长期记忆打过分量的 {len(paras)} 条：郑重 {by_g[3]} / 要紧 {by_g[2]} / 一般 {by_g[1]} / 琐碎 {by_g[0]}，"
                 f"用上过的 {sum(1 for p in paras if p.get('uses'))} 条\n"

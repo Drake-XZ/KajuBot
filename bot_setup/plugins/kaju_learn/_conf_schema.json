@@ -129,10 +129,87 @@
       }
     }
   },
+  "identity": {
+    "type": "object",
+    "description": "知识卡名称与别名",
+    "items": {
+      "alias_lookup_fallback": {
+        "type": "bool",
+        "description": "主名称未命中时允许用次级别名匹配",
+        "default": false
+      },
+      "max_aliases": {
+        "type": "int",
+        "description": "每张卡最多保留的别名数",
+        "default": 8
+      }
+    }
+  },
   "digest": {
     "type": "object",
     "description": "睡前消化：把最近学的挂到旧的上、合并重复、发现联系、冒出想弄明白的事",
     "items": {
+      "merge_mode": {
+        "type": "string",
+        "description": "自动合并模式",
+        "default": "strict",
+        "options": [
+          "off",
+          "pending",
+          "strict",
+          "legacy"
+        ]
+      },
+      "max_merges": {
+        "type": "int",
+        "description": "每轮最多合并几对",
+        "default": 2
+      },
+      "max_inherit_aliases": {
+        "type": "int",
+        "description": "合并时除主名外最多继承几个别名",
+        "default": 2
+      },
+      "max_new_aliases": {
+        "type": "int",
+        "description": "每张卡每轮消化最多新增几个别名",
+        "default": 1
+      },
+      "merge_cooldown_days": {
+        "type": "int",
+        "description": "再次合并前的冷却天数",
+        "default": 7
+      },
+      "mature_days": {
+        "type": "int",
+        "description": "成熟卡所需的不同天数",
+        "default": 3
+      },
+      "mature_facts": {
+        "type": "int",
+        "description": "成熟卡所需的确定事实数",
+        "default": 4
+      },
+      "mature_familiarity": {
+        "type": "float",
+        "description": "成熟卡的熟悉度阈值",
+        "default": 6.0
+      },
+      "allow_role_short_name": {
+        "type": "bool",
+        "description": "允许唯一的中文角色简称合并",
+        "default": true
+      },
+      "freeze_conflicted_updates": {
+        "type": "bool",
+        "description": "本轮冻结未通过合并的卡片改写",
+        "default": true
+      },
+      "fallback_links": {
+        "type": "bool",
+        "description": "待核对的卡片自动互相关联",
+        "default": false
+      },
       "enable": {
         "type": "bool",
         "description": "启用",
@@ -521,6 +598,31 @@
     "type": "object",
     "description": "例句库从真实聊天里长（11-20 晚，照 MaiBot 表达方式学习）：每晚从她前一天说过、效果好的话里挑几句，给回复器当参考（不改她的话）",
     "items": {
+      "shape_enabled": {
+        "type": "bool",
+        "description": "限制重复句式",
+        "default": true
+      },
+      "shape_window": {
+        "type": "int",
+        "description": "最近检查多少条例句",
+        "default": 24
+      },
+      "shape_max_same": {
+        "type": "int",
+        "description": "最近例句中同种强骨架上限",
+        "default": 4
+      },
+      "shape_max_ratio": {
+        "type": "float",
+        "description": "同种强骨架的最高占比",
+        "default": 0.2
+      },
+      "shape_min_active": {
+        "type": "int",
+        "description": "启用比例限制所需的有效例句数",
+        "default": 30
+      },
       "enable": {
         "type": "bool",
         "description": "开关",

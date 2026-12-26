@@ -16,6 +16,7 @@ import asyncio
 import datetime as dt
 import json
 import os
+import threading
 import re
 import time
 
@@ -273,6 +274,8 @@ class Diary:
         self.now = now
         self.day_key = day_key
         self.own_plan = own_plan
+        self._log_lock = threading.Lock()
+        self._deliveries = None
         self._dir = folder
         for sub in ("log", "log_caps", "diary", "weekly", "monthly"):
             os.makedirs(os.path.join(self._dir, sub), exist_ok=True)
@@ -304,18 +307,33 @@ class Diary:
             json.dump(data, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
 
-    def _append_log(self, rec: dict) -> str:
-        """记一条；返回它记在哪一天的文件里（"YYYY-MM-DD"）。"""
+    def _append_log(self, rec: dict) -> bool:
         now = self.now()
-        rec = {"t": now.strftime("%H:%M"), **rec}
         day = self.day_key(now)
+        text = str(rec.get("x") or "")
+        rec.update(t=now.strftime("%H:%M"), ts=now.timestamp(), d=day,
+                   truncated=bool(rec.get("truncated") or len(text) > 300), x=text[:300])
+        rec.setdefault("mid", "")
+        rec.setdefault("origin", "reply" if rec.get("u") == "self" else "incoming")
+        rec.setdefault("i", os.urandom(5).hex())
         path = os.path.join(self._dir, "log", day + ".jsonl")
+        delivery = rec.get("delivery_id")
         try:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        except Exception as exc:  # noqa: BLE001
+            with self._log_lock:
+                if delivery:
+                    if self._deliveries is None:
+                        self._deliveries = {(r.get("c"), r["delivery_id"]) for key in self._log_days()
+                                            for r in self._read_log(key) if r.get("delivery_id")}
+                    if (rec["c"], delivery) in self._deliveries:
+                        return True
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                if delivery:
+                    self._deliveries.add((rec["c"], delivery))
+            return True
+        except Exception as exc:
             self.log.warning(f"kaju_life: 写聊天记录失败: {exc}")
-        return day
+            return False
 
     def add_caption(self, ref, caption: str) -> None:
         day, i = ref
@@ -329,12 +347,16 @@ class Diary:
         path = os.path.join(self._dir, "log", day + ".jsonl")
         out = []
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, "rb") as f:
                 for line in f:
+                    if not line.endswith(b"\n"):
+                        break
                     try:
-                        out.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass
+                        row = json.loads(line)
+                        if isinstance(row, dict):
+                            out.append(row)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
         except FileNotFoundError:
             pass
         return out
@@ -426,9 +448,12 @@ class Diary:
             self._dump(self._names_path, self._names)
         if gid:
             await self._remember_group_name(event, gid)
-        rec = {"c": f"g{gid}" if gid else f"p{sid}", "u": sid, "n": name, "x": text[:300], "i": os.urandom(5).hex()}
+        rec = {"c": f"g{gid}" if gid else f"p{sid}", "u": sid, "n": name, "x": text,
+               "mid": str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")}
         rec.update(_marks(event))
-        day = self._append_log(rec)
+        if not self._append_log(rec):
+            return
+        day = rec["d"]
         try:
             event.set_extra(LOG_REF, (day, rec["i"]))
             for cap in event.get_extra(PENDING_CAPS) or []:
@@ -452,7 +477,8 @@ class Diary:
             text = "".join(f"@{a.get('name') or a['qq']}({a['qq']}) " for a in ats) + text
         except Exception:  # noqa: BLE001
             pass
-        self._append_log({"c": chat, "u": "self", "n": "佳树", "x": text[:300]})
+        self._append_log({"c": chat, "u": "self", "n": "佳树", "x": text,
+                          "turn_id": str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")})
         try:  # 她这句跟着发的表情包（meme_manager 在文字后面补发）：别人的表情会记，她自己的也记上（11-20）
             picked = event.get_extra("found_emotions") or []
             if picked and event.get_extra("meme_manager_legacy_probability_hit") is not False:

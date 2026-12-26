@@ -91,7 +91,7 @@ def _keeper_port() -> int:
 # ---------------------------------------------------------------- deploy
 
 # 哪一块由哪些插件用（热重载那些插件，它们开头的 kaju_core.fresh / kaju_platforms.fresh 就会换上新的）
-AREA_PLUGINS = {"senses": ["kaju_basics"], "heart": ["kaju_heart"], "memory": ["memory_weight"], "learn": ["kaju_learn"],
+AREA_PLUGINS = {"senses": ["kaju_basics"], "heart": ["kaju_heart"], "memory": ["memory_weight"], "learn": ["kaju_learn", "kaju_style"],
                 "life": ["kaju_life"], "voice": ["kaju_style"]}
 PLATFORM_PLUGINS = {"bili": ["kaju_basics", "kaju_dm"], "douyin": ["kaju_basics", "kaju_dm"],
                     "shared": ["kaju_basics", "kaju_dm"], "qq": ["kaju_heart"], "dm": ["kaju_dm"]}

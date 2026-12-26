@@ -37,6 +37,21 @@
         "type": "float",
         "description": "整理一次备忘的超时（秒）",
         "default": 60
+      },
+      "structured": {
+        "type": "bool",
+        "description": "使用冻结的同群发言记录",
+        "default": true
+      },
+      "max_rows": {
+        "type": "int",
+        "description": "最多保留的完整消息行",
+        "default": 24
+      },
+      "transcript_chars": {
+        "type": "int",
+        "description": "整理备忘的聊天记录字数预算",
+        "default": 4500
       }
     }
   },
@@ -129,6 +144,11 @@
         "type": "string",
         "description": "挑铭记用的模型；空 = 用模型格子表里“记忆”那一格（11-20 起；原来走主模型）",
         "default": ""
+      },
+      "expiry": {
+        "type": "bool",
+        "description": "按原话时间停用过期铭记，关闭后恢复原有保留规则",
+        "default": true
       }
     }
   },
@@ -486,5 +506,57 @@
         "default": ""
       }
     }
+  },
+  "review": {
+    "type": "object",
+    "description": "段落审核",
+    "items": {
+      "enable": {
+        "type": "bool",
+        "description": "启用评分冷静期、首次短期保护与群聊事实保留期",
+        "default": true
+      },
+      "corrections": {
+        "type": "bool",
+        "description": "按关联纠正隔离争议段落",
+        "default": true
+      },
+      "cooling_seconds": {
+        "type": "int",
+        "description": "评分前等待秒数",
+        "default": 900
+      },
+      "initial_protect_days": {
+        "type": "int",
+        "description": "新摘要首次保护上限（天）",
+        "default": 7
+      }
+    }
+  },
+  "carry": {
+    "type": "object",
+    "description": "追问续带",
+    "items": {
+      "enable": {
+        "type": "bool",
+        "description": "短追问沿用上轮检索结果",
+        "default": true
+      },
+      "ttl_seconds": {
+        "type": "int",
+        "description": "最长间隔（秒）",
+        "default": 480
+      },
+      "chars": {
+        "type": "int",
+        "description": "续带字数预算，最多 600",
+        "default": 600
+      }
+    }
+  },
+  "wave_1b": {
+    "type": "bool",
+    "description": "启用结构化工作备忘、纠正审核、冷静期、铭记有效期和追问续带",
+    "default": true
   }
 }

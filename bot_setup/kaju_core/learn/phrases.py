@@ -15,6 +15,8 @@ import json
 import os
 import re
 
+from .shape import signature, strong_skeleton
+
 FILE = "replyer_learned.json"  # 在 kaju_data\self\kaju_style 下（回复器的例子都在那儿）
 MEME = re.compile(r"&&[^&\n]{1,40}&&")
 NOISE = re.compile(r"^\[(图片|表情|视频|语音|文件[^\]]*|动画表情|戳一戳)[^\]]*\]$")
@@ -30,10 +32,10 @@ PROMPT = """下面是她昨天说过的几句话，每句带着前后的聊天�
 1. 效果好：后面有人接着她这句聊下去（回她、被逗笑、认同、顺着往下说）。没人理、被纠正、对方说没懂、她自己后来改口道歉的，不挑。
 2. 话本身好：像真人在 QQ 上随口说的，口气自然、不啰嗦；接住了对方，不是复述对方的话、不是解说员式的总结、不是长篇说明。
 3. 说法换个场合也能借鉴（不是只靠某件具体的事才成立的一句事实）。
-优先挑她自然用具体称呼或自称“佳树”、温柔接住对方的句子。害羞或俏皮只是偶尔的小反应；群友的梗、起哄口气和短促附和不当作她的说话样本。
+挑出自然像温水佳树、句式多样的句子：单行干脆直答、称呼放在句中或句尾、轻柔带笑的小俏皮或有主见的回应都很值得收，不要老是只挑“句首喊称呼 + 呀/呢双行反问”同一种模子；群友的梗、起哄口气和纯单字附和不当作她的说话样本。
 不挑：亲昵、撒娇、讨好、恋爱暧昧的话（想兄长、要抱抱、“兄长大人~”这种）；说自己是不是 AI、机器人的，或从 AI、模型训练的角度说话的；
 她编的自己的经历（说得像自己用过、试过、去过）；懂得超过初三学生的（技术、AI 模型这些说得头头是道，或像“某某模型确实容易这样”那样说得像很熟）；说错了事实的；
-道歉、认错的话（“不好意思”“对不起”）；用“哈哈哈”笑的（她笑用“wwww”）。
+道歉、认错的话（“不好意思”“对不起”）；用“哈哈哈”“wwww”这类大咧咧网聊口气笑的；机械套用“佳树也有点好奇……”“是因为A，还是B呢”固定模板的。
 宁缺毋滥，大多数天只有一两句、甚至一句都没有。
 她一条消息常有好几行（用 “ / ” 隔开）。只有其中几行好、别的行不该挑（比如第一行接得好、后面几行在撒娇或啰嗦），就只挑好的那几行。
 
@@ -141,20 +143,93 @@ def too_close(line: str, others: list[str], limit: float = 0.6) -> bool:
     return any(overlap(line, o) >= limit or (len(line) >= 6 and len(o) >= 6 and (line in o or o in line)) for o in others)
 
 
-def add(d: dict, items: list[dict], vecs: list, base_lines: list[str], now: float, day: str, max_total: int = 200) -> dict:
+SHAPE_DEFAULTS = {"enabled": True, "window": 24, "max_same": 4, "max_ratio": 0.20, "min_active": 30}
+
+
+def _ordered(items):
+    return sorted((x for x in items if x.get("status", "active") == "active"),
+                  key=lambda x: (x.get("t", 0), int(x.get("id", 0))))
+
+
+def _key(line, titles):
+    return strong_skeleton(signature(line, titles=titles, example=True))
+
+
+def _allowed(key, keys, window=24, max_same=4, max_ratio=0.20, min_active=30):
+    if not key:
+        return True
+    if window > 0 and keys[-window:].count(key) >= max_same:
+        return False
+    return len(keys) < min_active or (keys.count(key) + 1) / (len(keys) + 1) <= max_ratio
+
+
+def shape_allowed(line, active_items, *, window=24, max_same=4, max_ratio=0.20, min_active=30, titles=()) -> bool:
+    keys = [_key(x["line"], titles) for x in _ordered(active_items)]
+    return _allowed(_key(line, titles), keys, window, max_same, max_ratio, min_active)
+
+
+def _options(policy):
+    if policy is None or policy is False:
+        return None
+    if policy is True:
+        policy = {}
+    opts = {k: policy.get(k, policy.get("shape_" + k, v)) for k, v in SHAPE_DEFAULTS.items()}
+    return opts if opts.pop("enabled") else None
+
+
+def diversify_candidates(items, active_items, limit, *, policy=None, titles=()) -> list[dict]:
+    # 直接调用筛选函数时使用默认配额，旧的 add 调用仍由 shape_policy=None 保持原行为。
+    opts = _options({} if policy is None else policy)
+    if opts is None:
+        return items[:limit]
+    keys = [_key(x["line"], titles) for x in _ordered(active_items)]
+    seen, result = set(), []
+    for it in items:
+        if len(result) >= limit:
+            break
+        key = _key(it["line"], titles)
+        if key and (key in seen or not _allowed(key, keys, **opts)):
+            continue
+        if key:
+            seen.add(key)
+        keys.append(key)
+        result.append(it)
+    return result
+
+
+def add(d: dict, items: list[dict], vecs: list, base_lines: list[str], now: float, day: str, max_total: int = 200,
+        *, shape_policy=None, titles=()) -> dict:
     st = {"new": 0, "same": 0}
     have = [x["line"] for x in active(d)] + list(base_lines)
+    opts = _options(shape_policy)
+    seen = set()
     for it, v in zip(items, vecs):
         if not v or too_close(it["line"], have):
             st["same"] += 1
             continue
+        if opts is not None:
+            key = _key(it["line"], titles)
+            if key:
+                rows = _ordered(d["items"])
+                keys = [_key(x["line"], titles) for x in rows]
+                allowed = key not in seen and _allowed(key, keys, **opts)
+                if allowed and len(rows) >= max_total and len(rows) >= opts["min_active"]:
+                    # 先模拟入库和淘汰。满库时分母不会再增加。
+                    future = _ordered(rows + [{"line": it["line"], "t": now, "id": d["next_id"]}])
+                    retained = future[-max_total:] if max_total > 0 else []
+                    count = sum(_key(x["line"], titles) == key for x in retained)
+                    allowed = bool(retained) and count / len(retained) <= opts["max_ratio"]
+                if not allowed:
+                    st["shape_rejected"] = st.get("shape_rejected", 0) + 1
+                    continue
+                seen.add(key)
         d["items"].append({"id": d["next_id"], "situation": it["situation"], "line": it["line"], "src": "live",
                            "vec": v, "why": it.get("why", ""), "chat": it.get("chat", ""), "day": day, "t": now,
                            "status": "active"})
         d["next_id"] += 1
         have.append(it["line"])
         st["new"] += 1
-    act = sorted(active(d), key=lambda x: x.get("t", 0))
+    act = _ordered(d["items"]) if opts is not None else sorted(active(d), key=lambda x: x.get("t", 0))
     for x in act[:max(0, len(act) - max_total)]:
         x["status"] = "pushed"  # 库满了挤掉最早学的
     return st

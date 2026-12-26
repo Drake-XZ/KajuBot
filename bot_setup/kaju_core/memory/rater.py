@@ -9,9 +9,9 @@ import re
 SCALE = (
     "3 = 语重心长、真心话、郑重的叮嘱/嘱托/期望、认真的道歉或感谢、诉说心事或难过的事、严肃的批评或争执、"
     "气氛凝重的时刻，或者明确要佳树记住的话\n"
-    "2 = 以后要一直照着做的约定、规矩、称呼；关于对方本人的要紧事（身体、学业、工作、感情、家人、烦恼、重要的决定）\n"
-    "1 = 一般信息：对方的爱好、日常近况、聊过的话题\n"
-    "0 = 寒暄、玩笑、斗图、一次性的小事（帮忙推荐/查个东西、随口问问、等某人上线）、和谁都无关的闲聊"
+    "2 = 以后要一直照着做的长期约定、规矩、称呼；关于对方本人的长期要紧事（身体、学业、工作、感情、家人、烦恼、重要的决定）\n"
+    "1 = 一般信息：对方的爱好、日常近况、聊过的话题、一次性截止日或短期安排（如明天交作业、某天答辩、某次实验进度）\n"
+    "0 = 寒暄、玩笑、斗图、一次性的小事（帮忙推荐/查个东西、随口问问、等某人上线、让佳树执行一次性工具指令）、和谁都无关的闲聊"
 )
 
 KEEP_SYSTEM = (
@@ -86,13 +86,16 @@ def line_time(day: str, hhmm: str, day_start_hour: int, tz) -> float:
 def read_log_lines(path: str, start: int = 0) -> list[dict]:
     out = []
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, "rb") as f:
             for i, line in enumerate(f):
+                if not line.endswith(b"\n"):
+                    break
                 if i < start:
                     continue
                 try:
-                    out.append(json.loads(line))
-                except json.JSONDecodeError:
+                    row = json.loads(line)
+                    out.append(row if isinstance(row, dict) else {})
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     out.append({})
     except FileNotFoundError:
         pass

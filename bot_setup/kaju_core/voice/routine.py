@@ -16,6 +16,9 @@ import glob
 import json
 import os
 import re
+from dataclasses import dataclass
+
+from kaju_core.learn.shape import shape_similarity, signature, strong_skeleton
 
 MEME_TAG = re.compile(r"&&[^&\n]*&&")
 # 比较整句时不算的东西：称呼、自称、标点（原来在 variety.py，2026-11-13 那几条已关的说话规则删掉时挪过来）
@@ -114,6 +117,46 @@ def check(text: str, recent: list[str]) -> list[str]:
     if len(soft) >= SOFT_MIN:
         hits.append("soft:" + "、".join(soft))
     return hits
+
+
+@dataclass(frozen=True)
+class ShapeRisk:
+    level: str
+    streak: int
+    count: int
+    similarity: float
+    skeleton: str | None
+    reason: str
+
+
+def shape_risk(new: str, recent: list[str], *, titles=(), window: int = 8,
+               streak_high: int = 4, density_high: int = 6) -> ShapeRisk:
+    """窗口包含候选本身。强骨架按类别匹配，其他结构须有多个共同特征。"""
+    window = max(1, window)
+    shape = signature(new, titles=titles)
+    key = strong_skeleton(shape)
+    streak = count = 1
+    peak = 0.
+    history = recent[-window + 1:] if window > 1 else []
+    for distance, text in enumerate(reversed(history), 1):
+        prev = signature(text, titles=titles)
+        sim = shape_similarity(shape, prev)
+        peak = max(peak, sim)
+        features = sum(bool(v) and v == getattr(prev, k) for k, v in vars(shape).items() if k != "lines")
+        if (key and key == strong_skeleton(prev)) or (features >= 3 and sim >= .75):
+            count += 1
+            if streak == distance:
+                streak += 1
+    level, reason = "none", ""
+    if streak >= max(2, streak_high):
+        level, reason = "high", "streak"
+    elif len(history) + 1 == window and count >= max(2, density_high):
+        level, reason = "high", "density"
+    elif streak >= 3 or count >= 4:
+        level, reason = "medium", "streak" if streak >= 3 else "density"
+    elif streak >= 2:
+        level, reason = "low", "streak"
+    return ShapeRisk(level, streak, count, peak, key, reason)
 
 
 def load_sent(folder: str, days: int = 14) -> dict[str, list[str]]:

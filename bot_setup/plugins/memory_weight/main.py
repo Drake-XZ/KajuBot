@@ -80,6 +80,14 @@ class MemoryWeight(MemoryMind, Star):
         # （2026-11-15 kaju_learn 重载后新旧两个读书循环各读一遍同一段）
         await MemoryMind.terminate(self)
 
+    @filter.on_llm_request(priority=99000)
+    async def freeze_memory_turn(self, event: AstrMessageEvent, req: ProviderRequest):
+        await self.freeze_turn(event)
+
+    @filter.on_llm_request(priority=-12)
+    async def carry_recall(self, event: AstrMessageEvent, req: ProviderRequest):
+        await MemoryMind.carry_recall(self, event, req)
+
     @filter.on_llm_request(priority=98500)  # 早执行：不常变，留在系统提示的稳定前缀里
     async def inject_keepsakes(self, event: AstrMessageEvent, req: ProviderRequest):
         return await MemoryMind.inject_keepsakes(self, event, req)

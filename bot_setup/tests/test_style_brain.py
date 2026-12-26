@@ -814,5 +814,91 @@ class GroupAt(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(longctx._clean("@阿川(111111111) 兄长大人"), "@阿川 兄长大人")
 
 
+class SelectionTests(unittest.IsolatedAsyncioTestCase):
+    def test_query_sources(self):
+        query = replyer.resolve_example_query
+        source = {"cap": ["[图片]", "公园的樱花"], "q": {"x": "上周的计划"}}
+        self.assertEqual(query("佳树：去哪里玩", source=source), ("去哪里玩", "text"))
+        self.assertEqual(query("佳树：[图片]", source=source), ("公园的樱花", "image"))
+        self.assertEqual(query("（引用甲：上周的计划）[图片：公园的樱花]"), ("公园的樱花", "image"))
+        self.assertEqual(query("好", source={"q": source["q"]}), ("上周的计划", "quote"))
+        for text in ("好", "了", "666", "佳树", "[图片][表情]", "[戳一戳]", "（有人戳了戳你。戳你之前，TA刚说了：旅行计划）"):
+            self.assertFalse(query(text)[0], text)
+
+    async def test_snapshot_uses_original_hit_not_queue_or_burst_head(self):
+        style = KajuStyle(Context(), {"rewrite": V4})
+        ev = AstrMessageEvent(text="[图片]", group="42", sender="7")
+        ev.set_extra("_kaju_log_ref", ("2026-10-01", "b"))
+        rows = [{"u": uid, "i": key, "x": "[图片]", "cap": [cap], "d": "2026-10-01", "t": "10:00"}
+                for uid, key, cap in [("7", "a", "合并首条"), ("7", "b", "当前图像"),
+                                      ("self", "c", "自己的图"), ("9", "d", "其他人图")]]
+        diary = SimpleNamespace(recent=lambda chat, n: rows)
+        style.body.find = lambda name: SimpleNamespace(diary=diary) if name == "log_own" else None
+        self.assertEqual(style._ctx_end(rows, ev), (0, rows[1]))
+        for cap, expected in [(["当前图像"], "当前图像"), ([], "")]:
+            rows[1]["cap"] = cap
+            await style.rewrite_snapshot(ev, SimpleNamespace(contexts=[]))
+            source = ev.get_extra("_ks_rw_example_source")
+            self.assertIsNotNone(source)
+            self.assertEqual(replyer.resolve_example_query("别人的消息", source=source)[0], expected)
+            self.assertTrue(ev.get_extra("_ks_rw_ctx")[-1].endswith("[图片]"))
+
+    def test_policy_and_limits(self):
+        def row(line, src="", vec=(1, 0)):
+            return dict(line=line, src=src, vec=vec)
+        bank = [row("是甲还是乙", "novel"), row("是丙还是丁", "live"), row("是戊还是己", "curated_old"),
+                row("普通结构", "live", (.999, .04)), row("晚安", "live"), row("兄长大人走了", "novel"),
+                row("低相关", vec=(0, 1))]
+        self.assertEqual(replyer.pick(bank, [1, 0], k=0), [])
+        self.assertEqual(replyer.pick(bank, [1, 0], k=0, policy={}), [])
+        args = dict(kind="群聊", title="甲", floor=.52, max_live=1, policy={"shape_max": 1})
+        self.assertEqual(replyer.pick(bank, [1, 0], **args), [bank[0], bank[3]])
+        self.assertEqual(replyer.pick(bank, [1, 0], max_novel=0, max_old=0, **args), [bank[1]])
+        self.assertEqual(replyer.pick(bank, [1, 0], exclude_ids=[replyer.example_id(bank[0])], **args), [bank[1]])
+        self.assertEqual(replyer.pick(bank, [1, 0], recent_ids=[replyer.example_id(bank[0])], **args), [bank[1]])
+        self.assertEqual(replyer.pick(bank, [1, 0], policy={}, k=2, kind="群聊"), [bank[0], bank[3]])
+
+    def test_fallback_modes(self):
+        pool = [{"line": line, "id": str(i)} for i, line in enumerate(("晚安", "兄长大人好", "是甲还是乙", "普通结构"))]
+        args = dict(kind="群聊", title="甲")
+        pick = replyer.pick_fallback
+        self.assertEqual(pick(pool, mode="none", **args), [])
+        self.assertEqual(pick(pool, mode="legacy", **args), [pool[0]])
+        self.assertEqual(pick(pool[2], **args), [pool[2]])
+        self.assertEqual(pick([], **args), [])
+        self.assertEqual(pick(pool, recent_shapes=[replyer.signature("是丙还是丁")], **args), [pool[3]])
+        self.assertEqual(pick(pool, recent_ids=["2"], exclude_ids=["3"], **args), [])
+
+    async def test_disabled_and_diagnostics(self):
+        from unittest.mock import patch, AsyncMock
+        from kaju_core.senses import omni
+        row = dict(line="普通结构", situation="", vec=[1, 0])
+        with patch.object(replyer, "keys_for", return_value=[]), patch.object(omni, "plan", return_value=[]), \
+                patch.object(replyer, "load_bank", return_value=[row]) as bank, \
+                patch.object(replyer, "embed", new_callable=AsyncMock) as embed:
+            async def info(said, **cfg):
+                return (await replyer.reply("群聊", "甲", ["其他人：前文话题"], PLAN, cfg, said))[1]
+            self.assertFalse((await info("出发时间", replyer_examples=0))["examples"])
+            bank.assert_not_called()
+            for text, reason in [("", "empty_query"), ("[图片][图片]", "empty_query"), ("好", "unusable_query")]:
+                self.assertEqual((await info(text))["fallback_reason"], reason)
+            embed.assert_not_awaited()
+            bank.return_value = []
+            self.assertEqual((await info("出发时间"))["fallback_reason"], "empty_bank")
+            bank.return_value = [row]
+            embed.side_effect = TimeoutError
+            self.assertEqual((await info("出发时间"))["fallback_reason"], "embed_failed")
+            self.assertEqual(embed.await_args.args[-1], 1.5)
+            embed.side_effect = None
+            embed.return_value = [0, 1]
+            self.assertEqual((await info("出发时间"))["fallback_reason"], "below_floor")
+            embed.return_value = [1, 0]
+            bank.return_value = [dict(row, line="晚安")]
+            self.assertEqual((await info("出发时间"))["fallback_reason"], "scene_filtered")
+            bank.return_value = [dict(row, src="live")]
+            self.assertEqual((await info("出发时间", replyer_live_max=0))["fallback_reason"], "quota_filtered")
+            self.assertEqual((await info("出发时间"))["fallback_reason"], "")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

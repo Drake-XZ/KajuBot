@@ -10,11 +10,6 @@
     "default": true,
     "hint": "覆盖：上网查资料、发QQ空间说说、存表情包、改称呼、定时提醒、记住重要的事。"
   },
-  "retract_false_claims": {
-    "description": "没人让她存表情包、她也没存，却说\"存下来了\"时，发出去之前把这句删掉（不替她去存）",
-    "type": "bool",
-    "default": true
-  },
   "delay_seconds": {
     "description": "补做/更正前等几秒（让第一句先发出去）",
     "type": "float",
@@ -44,5 +39,30 @@
     "description": "补做时最多试几个模型（按 kaju_basics 挑模型的顺序）",
     "type": "int",
     "default": 3
+  },
+  "chat_lookup": {
+    "type": "bool",
+    "description": "核对查询聊天记录的承诺",
+    "default": true
+  },
+  "log_delivery": {
+    "type": "bool",
+    "description": "逐段记录已发送的补发消息",
+    "default": true
+  },
+  "append_history": {
+    "type": "bool",
+    "description": "在原轮次仍有效时将已发送内容写入历史",
+    "default": true
+  },
+  "writer_only": {
+    "type": "bool",
+    "description": "仅允许写手补发，关闭则停止补发",
+    "default": true
+  },
+  "wave_1b": {
+    "type": "bool",
+    "description": "启用聊天核实和逐段日志，关闭后仍保留写手与会话安全检查",
+    "default": true
   }
 }

@@ -64,6 +64,21 @@ class KajuLife(LifeMind, Star):
     async def inject_daily(self, event: AstrMessageEvent, req: ProviderRequest):
         return await LifeMind.inject_daily(self, event, req)
 
+    @filter.llm_tool(name="search_chat_log")
+    async def search_chat_log(self, event: AstrMessageEvent, keywords: str, speaker: str = "", days: int = 30):
+        """在当前聊天（仅限当前群或当前私聊）的原始聊天记录里按关键词和发言人查找原话及前后几行上下文。
+        当对方问“谁说的/哪天说的/原话是什么”、质疑你记错了人、或者你不确定某件事在当前聊天里是谁提过时，先调用这个工具核对原话再回答。
+
+        Args:
+            keywords(string): 字面关键词，多个词用空格分隔，例如 "50刀 额度" 或 "显卡"
+            speaker(string): 可选，限定发言人（QQ 号、当前聊天里的昵称，或 "self" 查佳树自己说过的）；不确定是谁说的就留空
+            days(number): 向前查找的天数，默认 30，最多 30
+        """
+        gid = event.get_group_id()
+        chat = f"g{gid}" if gid else f"p{event.get_sender_id()}"
+        result = await self.search_chat_log_for(chat, keywords, speaker, days)
+        return result.render()
+
     @filter.llm_tool(name="read_diary")
     async def read_diary(self, event: AstrMessageEvent, when: str = ""):
         """翻看你自己以前写的日记、周记或月记，回想某天/某周/某月发生了什么。被问到"那天/上周/上个月发生了什么、你还记得吗"时先翻一下再回答。

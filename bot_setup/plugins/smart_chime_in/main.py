@@ -202,7 +202,14 @@ class GroupState:
     names: dict = field(default_factory=dict)  # QQ -> 群里的名字
     coming: dict = field(default_factory=dict)  # 到了、还没走到 maybe_chime_in 的消息（多半在等图片描述）：id(event) -> (QQ, 时间, event)
     waiting: dict = field(default_factory=dict)  # 正在等她说完 / 等 TA 下一条的"接着聊"：QQ -> follow
+    replan_ids: deque = field(default_factory=lambda: deque(maxlen=512))
+    replan_pending: deque = field(default_factory=lambda: deque(maxlen=512))
     replan_seen: dict = field(default_factory=dict)  # 上一轮重想并已发出回复时看过的同人消息截止时间：QQ -> 时间
+
+
+def _log_id(event):
+    ref = event.get_extra("_kaju_log_ref")
+    return str(ref[1]) if ref and len(ref) > 1 else ""
 
 
 def _plain_text(event: AstrMessageEvent) -> str:
@@ -293,7 +300,7 @@ class SmartChimeIn(Star):
         now = time.time()
         st.wake_pending[token] = now
         call = self._c("call_only_notes", True) and _call_only(event)
-        st.wake_info[token] = {"event": event, "sender": sender, "name": event.get_sender_name() or "群友",
+        st.wake_info[token] = {"event": event, "ids": [_log_id(event)], "sender": sender, "name": event.get_sender_name() or "群友",
                                "text": _wake_text(event), "t": now, "t0": now, "earlier": [], "call": call}
         event.set_extra("_chime_wake_token", token)
         quiet = self._c("wake_quiet_seconds", 3.0)
@@ -334,6 +341,7 @@ class SmartChimeIn(Star):
         info = st.wake_info.pop(token, None)
         st.wake_pending.pop(token, None)
         if info and newer is not None:
+            newer["ids"] = info.get("ids", []) + newer.get("ids", [])
             newer["earlier"] = info["earlier"] + [info["text"]] + newer["earlier"]
             newer["t0"] = min(newer["t0"], info["t0"])
             also = newer.setdefault("also", [])
@@ -656,13 +664,16 @@ class SmartChimeIn(Star):
             piece = text or "[图片]"
             t0 = time.time()
             waiting = st.waiting.get(sender)
+            ids = [_log_id(event)]
             if st.follow and st.follow["sender"] == sender:  # 一句话拆成几条发的，拼起来
+                ids = st.follow.get("ids", []) + ids
                 piece = (st.follow["text"] + " / " + piece)[-120:]
                 t0 = st.follow.get("t0", t0)
             elif waiting:  # TA 前一条的接着聊正在等这条（等图片描述）：拼起来一起回
+                ids = waiting.get("ids", []) + ids
                 piece = (waiting["text"] + " / " + piece)[-120:]
                 t0 = waiting.get("t0", waiting["t"])
-            st.follow = {"sender": sender, "name": event.get_sender_name() or "群友", "text": piece[:120],
+            st.follow = {"sender": sender, "ids": ids, "name": event.get_sender_name() or "群友", "text": piece[:120],
                          "t": time.time(), "t0": t0}
 
         # 等这一波说完：安静 quiet_seconds 秒内没有新消息，才由最后一条来做决定。
@@ -700,7 +711,7 @@ class SmartChimeIn(Star):
                 if st.follow is None:
                     st.follow = follow
                 return
-            if follow.get("t", 0.0) <= st.seen_until:
+            if self._covered(st, follow.get("ids"), follow.get("t", 0.0) <= st.seen_until):
                 logger.info(f"smart_chime_in: {follow['name']} 这几句她上次回复时已经看过了，不再单独回: {follow['text'][:30]}")
                 return
             conv_mgr = self.context.conversation_manager
@@ -825,9 +836,10 @@ class SmartChimeIn(Star):
             if info is None:
                 return
             covered_t = st.replan_seen.get(info["sender"], 0.0)
-            if covered_t and info["t"] <= covered_t and not any(
+            by_time = covered_t and info["t"] <= covered_t and not any(
                 m["sender"] == info["sender"] and m["t"] > covered_t for m in st.recent
-            ):
+            )
+            if self._covered(st, info.get("ids") or [_log_id(event)], by_time):
                 wakes.pop(token, None)
                 event.is_at_or_wake_command = False
                 event.stop_event()
@@ -915,6 +927,11 @@ class SmartChimeIn(Star):
             info = follows.pop(event.get_extra("_chime_follow_token"), None)
             if info is None:
                 return
+            follow = event.get_extra("_chime_follow") or {}
+            if self._covered(st, follow.get("ids"), False):
+                event.is_at_or_wake_command = False
+                event.stop_event()
+                return
             newer = [w for w in follows.values() if w["t"] > info["t"]]
             newer += [w for w in self._alive_wakes(st).values() if w["t"] > info["t"]]
             prev = float(event.get_extra("_chime_prev_spoke") or 0.0)
@@ -947,6 +964,7 @@ class SmartChimeIn(Star):
     @filter.on_llm_request(priority=-5)  # 在内置群聊上下文（priority 0）之后
     async def show_late_messages(self, event: AstrMessageEvent, req: ProviderRequest):
         """叫她之后、开始回复之前新来的群消息，也放进这一轮给她看。"""
+        event.set_extra("_ks_wait_for_sent", True)
         if not event.get_group_id():
             return
         st = self._groups[event.unified_msg_origin]
@@ -1042,8 +1060,27 @@ class SmartChimeIn(Star):
         event.clear_result()
         event.stop_event()
 
-    @staticmethod
-    def _note_replan_covered(st: GroupState, event: AstrMessageEvent) -> None:
+    def _covered(self, st, ids, by_time):
+        if ids and self._c("replan_message_coverage", True):
+            if any(i in st.replan_pending for i in ids):
+                return False
+            if all(i and i in st.replan_ids for i in ids):
+                return True
+        return by_time
+
+    def _note_replan_covered(self, st: GroupState, event: AstrMessageEvent) -> None:
+        coverage = event.get_extra("_ks_replan_coverage")
+        if self._c("replan_message_coverage", True) and isinstance(coverage, dict):
+            for key, records in (("processed_ids", st.replan_ids), ("pending_ids", st.replan_pending)):
+                for ident in map(str, coverage.get(key) or ()):
+                    if ident not in records:
+                        records.append(ident)
+            for ident in list(st.replan_pending):
+                if ident in st.replan_ids:
+                    st.replan_pending.remove(ident)
+            if not coverage.get("pending_ids"):
+                st.seen_until = max(st.seen_until, float(coverage.get("watermark") or 0.0))
+            return
         covered = event.get_extra("_ks_replan_covered")
         if not covered or not isinstance(covered, tuple) or len(covered) != 2:
             return
@@ -1069,13 +1106,16 @@ class SmartChimeIn(Star):
                 return
             st = self._groups[event.unified_msg_origin]
             st.reply_start = (time.time(), str(event.get_sender_id()))
-            self._note_replan_covered(st, event)
             text = "".join(c.text for c in chain if isinstance(c, Plain))
             if ASKED.search(text):
                 event.set_extra("_chime_asked", True)
 
     @filter.after_message_sent()
     async def mark_spoke(self, event: AstrMessageEvent):
+        if commit := event.get_extra("_ks_commit_sent"):
+            event.set_extra("_ks_commit_sent", None)
+            if not event.is_stopped() and not event.get_extra("_chime_undone"):
+                commit()
         if event.get_group_id():
             st = self._groups[event.unified_msg_origin]
             st.last_spoke = time.time()

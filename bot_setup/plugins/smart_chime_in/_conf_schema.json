@@ -4,6 +4,11 @@
     "type": "bool",
     "default": true
   },
+  "replan_message_coverage": {
+    "type": "bool",
+    "description": "按消息 ID 去重，重想有遗漏时保留待处理的消息",
+    "default": true
+  },
   "quiet_seconds": {
     "description": "群里安静多少秒算一波聊完，再决定要不要插话",
     "type": "float",

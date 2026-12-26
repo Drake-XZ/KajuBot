@@ -10,6 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from copy import deepcopy
+
+from . import guard as G, history as H
 
 KINDS = ("作品", "角色", "人物", "梗", "游戏", "歌曲", "知识", "做法", "地方", "东西", "其他")
 LEVELS = ("听说过", "知道一些", "挺熟", "很懂")
@@ -43,8 +46,8 @@ def clean(s, cap: int = 16) -> str:
 
 
 def norm(s: str) -> str:
-    """比较用：去掉书名号、空格、标点，英文小写。"""
-    return re.sub(r"[\s\W_]+", "", clean(s, 40)).lower()
+    """比较用：忽略空格和装饰标点，保留版本小数点与语言名符号。"""
+    return re.sub(r"[^\w.+#]|_", "", G.identity_key(clean(s, 40)))
 
 
 def is_self(name, extra: set[str] | None = None) -> bool:
@@ -140,22 +143,70 @@ def live(book: dict) -> list[dict]:
     return [c for c in book["cards"].values() if not c.get("removed")]
 
 
-def find(book: dict, name: str) -> dict | None:
-    """按名字或别名找（规范化后完全相同）。"""
-    n = norm(name)
-    if not n:
-        return None
+def build_name_index(book) -> dict[str, set[str]]:
+    index = {}
     for c in live(book):
-        if any(norm(x) == n for x in names_of(c)):
-            return c
-    return None
+        for name in names_of(c):
+            if key := norm(name):
+                index.setdefault(key, set()).add(c["id"])
+    return index
+
+
+def resolve_name(book, name, *, index=None):
+    if not isinstance(name, str):
+        return None
+    owners = (index if index is not None else build_name_index(book)).get(norm(name), set())
+    return get_live_exact(book, next(iter(owners))) if len(owners) == 1 else None
+
+
+def audit_names(book):
+    return {key: ids for key, ids in build_name_index(book).items() if len(ids) > 1}
+
+
+def plan_name_repair(book):
+    """只剔除冲突或重复别名。同名主卡留给人工核对，不猜归属。"""
+    conflicts = audit_names(book)
+    plan = {}
+    for card in live(book):
+        seen = {norm(card["name"])}
+        aliases = []
+        for alias in card.get("aliases", []):
+            key = norm(alias)
+            if key and key not in conflicts and key not in seen:
+                aliases.append(alias)
+                seen.add(key)
+        if aliases != card.get("aliases", []):
+            plan[card["id"]] = aliases
+    return plan
+
+
+def apply_name_repair(book, plan):
+    if plan != plan_name_repair(book):
+        raise ValueError("名称修复计划已过期")
+    for cid, aliases in plan.items():
+        get_live_exact(book, cid)["aliases"] = list(aliases)
+    return len(plan)
+
+
+def find(book: dict, name: str) -> dict | None:
+    return resolve_name(book, name)
+
+
+def get_live_exact(book, cid):
+    c = book["cards"].get(cid) if isinstance(cid, str) else None
+    return c if c and not c.get("removed") and c["id"] == cid else None
 
 
 def get(book: dict, cid) -> dict | None:
-    c = book["cards"].get(str(cid or "").strip())
-    while c is not None and c.get("removed") and c.get("merged_into"):
-        c = book["cards"].get(c["merged_into"])
-    return c if c is not None and not c.get("removed") else None
+    cid = str(cid or "").strip()
+    visited = set()
+    while cid and cid not in visited:
+        visited.add(cid)
+        c = book["cards"].get(cid)
+        if not c or not c.get("removed"):
+            return c
+        cid = c.get("merged_into")
+    return None
 
 
 def _new_card(book: dict, name: str, kind: str, now: float) -> dict:
@@ -170,11 +221,62 @@ def _new_card(book: dict, name: str, kind: str, now: float) -> dict:
     return card
 
 
-def add_alias(card: dict, alias) -> None:
-    a = clean(alias, 16)
-    if a and not is_generic(a) and not is_self(a) and norm(a) not in {norm(x) for x in names_of(card)}:
-        card.setdefault("aliases", []).append(a)
-        card["aliases"] = card["aliases"][-8:]
+def valid_alias(alias, exclude=None):
+    if not isinstance(alias, str) or not alias.strip():
+        return ""
+    a = clean(alias, len(alias))
+    if not a or len(norm(a)) < 2 or is_self(a, exclude) or is_generic(a) or len(a) > 16:
+        return ""
+    return a
+
+
+def add_alias(card, alias, *, book=None, index=None, max_aliases=8, exclude=None) -> bool:
+    a = valid_alias(alias, exclude)
+    if not a or card.get("removed"):
+        return False
+    key = norm(a)
+    if key in {norm(x) for x in names_of(card)}:
+        return False
+    if book is not None:
+        if get_live_exact(book, card["id"]) is not card:
+            return False
+        if index is None:
+            index = build_name_index(book)
+    if index is not None and index.get(key, set()) - {card["id"]}:
+        return False
+    if len(card.get("aliases", [])) >= max_aliases:
+        return False
+    card.setdefault("aliases", []).append(a)
+    if index is not None:
+        index.setdefault(key, set()).add(card["id"])
+    return True
+
+
+def _aliases(item):
+    return item["aliases"] if isinstance(item.get("aliases"), list) else []
+
+
+def resolve_item_target(book, item, *, index, allowed_refs=None, alias_lookup_fallback=False):
+    """返回 (existing/new/conflict, card)。歧义与无匹配分开，避免歧义时另建重名卡。"""
+    key = norm(item.get("name"))
+    hit = resolve_name(book, item.get("name"), index=index)
+    if index.get(key) and not hit:
+        return "conflict", None
+    ref = item.get("ref")
+    if ref:
+        target = get_live_exact(book, ref)
+        if not target or (allowed_refs is not None and ref not in allowed_refs) or (hit and hit is not target):
+            return "conflict", None
+        return "existing", target
+    if hit:
+        return "existing", hit
+    if alias_lookup_fallback:
+        ids = {cid for a in _aliases(item) if valid_alias(a) for cid in index.get(norm(a), ())}
+        if len(ids) > 1:
+            return "conflict", None
+        if ids:
+            return "existing", get_live_exact(book, ids.pop())
+    return "new", None
 
 
 def demote(card: dict, text: str, why: str, now: float) -> bool:
@@ -279,30 +381,37 @@ def touch(card: dict, src: dict, now: float, day: str) -> None:
 
 
 def apply_items(book: dict, items: list, src: dict, now: float, day: str,
-                exclude: set[str] | None = None, max_items: int = 8) -> dict:
+                exclude: set[str] | None = None, max_items: int = 8, *,
+                allowed_refs=None, policy=None) -> dict:
     """把模型挑出来的东西记进本子。src = {how, who, chat, title, trust}（trust 0 = 不太可靠，来的都当"拿不准"）。"""
     stats = {"new": [], "more": [], "doubt": 0, "fixed": 0}
     pending_links = []
-    seen_here: dict[str, dict] = {}
-    for it in (items or [])[:max_items]:
-        if not isinstance(it, dict):
+    policy = policy or G.LearnPolicy()
+    index = build_name_index(book)
+    batch = [it for it in (items or [])[:max_items] if isinstance(it, dict)]
+    reserved = {norm(it.get("name")) for it in batch}
+    for it in batch:
+        name = valid_alias(it.get("name"), exclude)
+        if not name:
             continue
-        name = clean(it.get("name"), 16)
-        if not name or is_self(name, exclude) or is_generic(name):
+        status, found = resolve_item_target(book, it, index=index, allowed_refs=allowed_refs,
+                                            alias_lookup_fallback=policy.alias_lookup_fallback)
+        if status == "conflict":
+            stats.setdefault("conflicts", []).append(name)
             continue
-        found = get(book, str(it.get("ref") or "")) if it.get("ref") else None
-        if found is None:
-            found = find(book, name) or next((find(book, a) for a in (it.get("aliases") or []) if find(book, a)), None)
         kind = str(it.get("kind") or "").strip()
-        created = found is None
-        card: dict = found if found is not None else _new_card(book, name, kind, now)
-        if not created and norm(name) not in {norm(x) for x in names_of(card)}:
-            add_alias(card, name)
+        created = status == "new"
+        card = _new_card(book, name, kind, now) if created else found
+        if created:
+            index[norm(name)] = {card["id"]}
+        elif norm(name) not in index:
+            if not add_alias(card, name, book=book, index=index, max_aliases=policy.max_aliases, exclude=exclude):
+                continue
         if card.get("kind") == "其他" and kind in KINDS:
             card["kind"] = kind
-        for a in it.get("aliases") or []:
-            if not is_self(a, exclude):
-                add_alias(card, a)
+        for a in _aliases(it):
+            if isinstance(a, str) and norm(a) not in reserved:
+                add_alias(card, a, book=book, index=index, max_aliases=policy.max_aliases, exclude=exclude)
         who = clean(it.get("who") or src.get("who", ""), 16)
         s = {**src, "who": who or src.get("who", "")}
         sure = bool(it.get("sure", True)) and int(src.get("trust", 1)) > 0
@@ -327,13 +436,12 @@ def apply_items(book: dict, items: list, src: dict, now: float, day: str,
         for ln in it.get("links") or []:
             if isinstance(ln, dict):
                 pending_links.append((card, str(ln.get("to") or ""), str(ln.get("rel") or "")))
-        seen_here[norm(card["name"])] = card
         if created:
             stats["new"].append(card["name"])
         elif got_any:
             stats["more"].append(card["name"])
     for card, to_name, rel in pending_links:
-        to = seen_here.get(norm(to_name)) or find(book, to_name)
+        to = resolve_name(book, to_name, index=index)
         if to is None and is_self(to_name, exclude):
             continue
         link(card, to, rel, to_name)
@@ -480,53 +588,175 @@ def parse_json(text: str) -> dict | None:
 
 
 # ---------------------------------------------------------------- 消化（睡前理一理）
-def apply_digest(book: dict, data: dict, now: float, ids: set[str]) -> dict:
-    """ids：这次给模型看的条目，只改这些。"""
-    stats = {"merged": 0, "updated": 0, "links": 0, "wonders": 0, "aha": ""}
-    for m in data.get("merge") or []:
-        if not isinstance(m, dict):
+def _redirect(links, source, keep_id, drop_id):
+    result, seen = [], set()
+    for old in links:
+        ln = deepcopy(old)
+        if ln.get("to") == drop_id:
+            ln["to"] = keep_id
+        key = ("id", ln["to"]) if ln.get("to") else ("name", norm(ln.get("name")))
+        if ln.get("to") != source and key not in seen:
+            seen.add(key)
+            result.append(ln)
+    return result[-MAX_LINKS:]
+
+
+def plan_merge(book, keep_id, drop_id, *, now, ids=None, ctx=None, policy=None):
+    """计划只保存变化的卡和反向边，尚未写入本子。"""
+    policy = policy or G.LearnPolicy()
+    ctx = ctx or G.DigestContext()
+    result = G.decide_merge(book, keep_id, drop_id, ids=book["cards"].keys() if ids is None else ids,
+                            ctx=ctx, policy=policy, now=now)
+    if result != "merge":
+        return None
+    keep, drop = (deepcopy(get_live_exact(book, i)) for i in (keep_id, drop_id))
+    index = build_name_index(book)
+    for owners in index.values():
+        owners.discard(drop_id)
+    add_alias(keep, drop["name"], index=index, max_aliases=policy.max_aliases)
+    count = 0
+    for alias in drop.get("aliases", []):
+        if count >= policy.max_inherit_aliases:
+            break
+        count += add_alias(keep, alias, index=index, max_aliases=policy.max_aliases)
+    for f in drop["facts"]:
+        add_fact(keep, f["x"], f, float(f.get("t", now)), f.get("sure", True))
+    keep["doubts"] = (keep["doubts"] + drop["doubts"])[-MAX_DOUBTS:]
+    keep["srcs"] = sorted(keep["srcs"] + drop["srcs"], key=lambda s: s.get("t", 0))[-MAX_SRCS:]
+    keep["days"] = sorted(set(keep["days"]) | set(drop["days"]))[-MAX_DAYS:]
+    keep["links"] = _redirect(keep["links"] + drop["links"], keep_id, keep_id, drop_id)
+    keep["used"] = int(keep.get("used", 0)) + int(drop.get("used", 0))
+    keep["t0"], keep["t1"] = min(keep["t0"], drop["t0"]), max(keep["t1"], drop["t1"])
+    for key in ("what", "view"):
+        if not keep.get(key):
+            keep[key] = drop.get(key, "")
+    keep["last_merge_at"] = now
+    drop["removed"], drop["merged_into"] = True, keep_id
+    links = {}
+    for c in live(book):
+        cid = c["id"]
+        if cid not in (keep_id, drop_id) and any(ln.get("to") == drop_id for ln in c["links"]):
+            links[cid] = _redirect(c["links"], cid, keep_id, drop_id)
+    return {"keep": keep, "drop": drop, "links": links, "baseline": H.digest(book["cards"])}
+
+
+def apply_merge(book, plan) -> H.MergeDelta:
+    if not plan or plan["baseline"] != H.digest(book["cards"]):
+        raise ValueError("合并计划无效或已过期")
+    keep, drop = (get_live_exact(book, plan[k]["id"]) for k in ("keep", "drop"))
+    before = deepcopy({"keep": keep, "drop": drop,
+                       "links": {i: get_live_exact(book, i)["links"] for i in plan["links"]}})
+    keep.update(deepcopy(plan["keep"]))
+    drop.update(deepcopy(plan["drop"]))
+    for cid, links in plan["links"].items():
+        get_live_exact(book, cid)["links"] = deepcopy(links)
+    delta = H.MergeDelta(keep=keep["id"], drop=drop["id"], t=keep["last_merge_at"], before=before, after={})
+    delta["after"] = H.after_hashes(book, delta)
+    return delta
+
+
+def _pending(book, a, b, ctx, now, *, fallback_links):
+    ctx.frozen.update((a, b))
+    ctx.pending.append({"keep": a, "drop": b, "t": now})
+    if fallback_links:
+        x, y = get_live_exact(book, a), get_live_exact(book, b)
+        if x and y:
+            link(x, y, "待核对")
+            link(y, x, "待核对")
+
+
+def apply_batches(book, batches, now, *, ctx=None, policy=None):
+    """先处理全轮合并，再处理更新。每批仍只允许引用展示过的原始 id。"""
+    policy = policy or G.LearnPolicy()
+    ctx = ctx or G.DigestContext()
+    batches = list(batches)
+    proposals = [(m.get("keep"), m.get("drop"), ids) for data, ids in batches
+                 for m in data.get("merge") or [] if isinstance(m, dict) and G.valid_pair(m.get("keep"), m.get("drop"))]
+    ctx.conflicted.update(G.resolve_merge_graph((a, b) for a, b, _ in proposals))
+    ctx.frozen.update(ctx.conflicted)
+    total = {"merged": 0, "updated": 0, "links": 0, "wonders": 0, "aha": [], "pending": 0}
+    seen = set()
+    for a, b, ids in proposals:
+        if (a, b) in seen:
             continue
-        keep, drop = get(book, m.get("keep")), get(book, m.get("drop"))
-        if not keep or not drop or keep["id"] == drop["id"] or keep["id"] not in ids or drop["id"] not in ids:
+        seen.add((a, b))
+        plan = plan_merge(book, a, b, now=now, ids=ids, ctx=ctx, policy=policy)
+        if plan is None:
+            if policy.merge_mode != "off":
+                _pending(book, a, b, ctx, now, fallback_links=policy.fallback_links and {a, b} <= ids)
+                total["pending"] += 1
+            else:
+                ctx.frozen.update((a, b))
             continue
-        for a in names_of(drop):
-            add_alias(keep, a)
-        for f in drop["facts"]:
-            add_fact(keep, f["x"], f, float(f.get("t", now)), f.get("sure", True))
-        keep["doubts"] = (keep["doubts"] + drop["doubts"])[-MAX_DOUBTS:]
-        keep["srcs"] = sorted(keep["srcs"] + drop["srcs"], key=lambda s: s.get("t", 0))[-MAX_SRCS:]
-        keep["days"] = sorted(set(keep["days"]) | set(drop["days"]))[-MAX_DAYS:]
-        keep["links"] = (keep["links"] + [ln for ln in drop["links"] if ln.get("to") != keep["id"]])[-MAX_LINKS:]
-        keep["used"] = int(keep.get("used", 0)) + int(drop.get("used", 0))
-        keep["t0"], keep["t1"] = min(keep["t0"], drop["t0"]), max(keep["t1"], drop["t1"])
-        if not keep.get("what"):
-            keep["what"] = drop.get("what", "")
-        if not keep.get("view"):
-            keep["view"] = drop.get("view", "")
-        drop["removed"], drop["merged_into"] = True, keep["id"]
-        for c in live(book):
-            for ln in c["links"]:
-                if ln.get("to") == drop["id"]:
-                    ln["to"] = keep["id"]
-            c["links"] = [ln for ln in c["links"] if ln.get("to") != c["id"]]
-        stats["merged"] += 1
+        ctx.deltas.append(apply_merge(book, plan))
+        ctx.involved.update((a, b))
+        total["merged"] += 1
+    for data, ids in batches:
+        st = _apply_updates(book, data, now, ids, policy, ctx)
+        for key in ("updated", "links", "wonders"):
+            total[key] += st[key]
+        if st["aha"]:
+            total["aha"].append(st["aha"])
+    # 同轮的改写也属于提交后像。多次合并涉及同一反向边时，按逆序生成可逐次撤销的哈希。
+    if total["merged"]:
+        scratch = deepcopy(book)
+        for delta in reversed(ctx.deltas[-total["merged"]:]):
+            delta["after"] = H.after_hashes(scratch, delta)
+            H.apply_undo_merge(scratch, delta)
+    return total
+
+
+def validate_digest(baseline, book, ctx, policy=None):
+    policy = policy or G.LearnPolicy()
+    old = audit_names(baseline)
+    if any(not ids <= old.get(key, set()) for key, ids in audit_names(book).items()):
+        raise ValueError("消化引入名称冲突")
+    dropped = {d["drop"] for d in ctx.deltas}
+    if book["cards"].keys() != baseline["cards"].keys() or len(ctx.involved) != 2 * len(ctx.deltas):
+        raise ValueError("合并范围异常")
+    for delta in ctx.deltas:
+        if (not get_live_exact(book, delta["keep"]) or get_live_exact(book, delta["drop"])
+                or book["cards"][delta["drop"]].get("merged_into") != delta["keep"]):
+            raise ValueError("无效合并指向")
+    for c in live(book):
+        prior = baseline["cards"][c["id"]]
+        if len(c.get("aliases", [])) > max(policy.max_aliases, len(prior.get("aliases", []))):
+            raise ValueError("别名超出容量")
+        if any(ln.get("to") in dropped or ln.get("to") == c["id"] for ln in c["links"]):
+            raise ValueError("合并后仍有自环或指向被合并卡的关系")
+
+
+def apply_digest(book: dict, data: dict, now: float, ids: set[str], *, policy=None, ctx=None) -> dict:
+    stats = apply_batches(book, [(data, ids)], now, policy=policy, ctx=ctx)
+    stats["aha"] = next(iter(stats["aha"]), "")
+    return stats
+
+
+def _apply_updates(book, data, now, ids, policy, ctx):
+    stats = {"updated": 0, "links": 0, "wonders": 0, "aha": ""}
+    index = build_name_index(book)
     for u in data.get("update") or []:
         if not isinstance(u, dict):
             continue
-        c = get(book, u.get("id"))
+        c = get_live_exact(book, u.get("id"))
         if not c or c["id"] not in ids:
             continue
+        cid = c["id"]
+        if policy.freeze_conflicted_updates and cid in ctx.frozen:
+            continue
         changed = False
-        for a in u.get("aliases") or []:
-            if isinstance(a, str) and not is_self(a) and norm(a) not in {norm(x) for x in names_of(c)}:
-                add_alias(c, a)
+        for a in _aliases(u):
+            if ctx.added.get(cid, 0) >= policy.max_new_aliases:
+                break
+            if add_alias(c, a, book=book, index=index, max_aliases=policy.max_aliases):
+                ctx.added[cid] = ctx.added.get(cid, 0) + 1
                 changed = True
         what = " ".join(str(u.get("what") or "").split())[:60]
         if what and what != c.get("what"):
             c["what"], changed = what, True
         facts = [" ".join(str(x).split())[:60] for x in (u.get("facts") or [])
                  if len(str(x).strip()) >= 4 and not about_self(x)]
-        if facts:
+        if facts and (cid not in ctx.involved or policy.merge_mode == "legacy"):
             old = c["facts"]
             new = []
             for x in facts[:MAX_FACTS]:
@@ -547,7 +777,7 @@ def apply_digest(book: dict, data: dict, now: float, ids: set[str]) -> dict:
     for ln in data.get("links") or []:
         if not isinstance(ln, dict):
             continue
-        a, b = get(book, ln.get("from")), get(book, ln.get("to"))
+        a, b = get_live_exact(book, ln.get("from")), get_live_exact(book, ln.get("to"))
         if a and b and a["id"] in ids and b["id"] in ids:
             stats["links"] += link(a, b, str(ln.get("rel") or ""))
     wonders = book.setdefault("wonders", [])
@@ -560,7 +790,9 @@ def apply_digest(book: dict, data: dict, now: float, ids: set[str]) -> dict:
             continue
         if any(x in q + " " + kw for x in WHO_SHE_IS) or is_self(kw):  # 她就是温水佳树，不去"弄明白"自己
             continue
-        about = get(book, str(w.get("about") or ""))
+        about = get_live_exact(book, w.get("about"))
+        if about and about["id"] not in ids:
+            about = None
         wonders.append({"q": q, "kw": kw, "about": about["id"] if about else "", "t": now, "tried": 0})
         stats["wonders"] += 1
     book["wonders"] = [w for w in wonders if now - float(w.get("t", now)) < 14 * 86400][-6:]
@@ -569,14 +801,14 @@ def apply_digest(book: dict, data: dict, now: float, ids: set[str]) -> dict:
         aha = ""
     if aha:
         about, best = None, 10 ** 6
-        for c in (get(book, i) for i in sorted(ids)):  # 挂在这句里最先提到的那样东西上
+        for c in (get_live_exact(book, i) for i in sorted(ids)):  # 挂在这句里最先提到的那样东西上
             if not c or not mentioned(c, aha):
                 continue
             pos = min((aha.lower().find(clean(n, 40).lower()) for n in names_of(c)
                        if clean(n, 40) and clean(n, 40).lower() in aha.lower()), default=-1)
             if pos != -1 and pos < best:
                 about, best = c, pos
-        if about is not None:
+        if about is not None and not (policy.freeze_conflicted_updates and about["id"] in ctx.frozen):
             about["aha"] = aha
         stats["aha"] = aha
     return stats

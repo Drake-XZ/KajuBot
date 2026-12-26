@@ -33,6 +33,8 @@
 from __future__ import annotations
 
 from ..body import Answer, Request, Turn  # noqa: F401 — 只用在类型标注里
+from copy import deepcopy
+from . import guard as G, history as H
 import asyncio
 import datetime as dt
 import hashlib
@@ -131,7 +133,7 @@ class LearnMind:
         self._dirty = False
         self.reader = Reader(self)
         self._task = self._rtask = None
-        if self._cfg("enable", True):
+        if not self._corrupt and self._cfg("enable", True):
             try:
                 loop = asyncio.get_running_loop()
                 self._task = loop.create_task(self._loop())
@@ -149,13 +151,17 @@ class LearnMind:
         return default if cur is None or cur == "" else cur
 
     def _load(self) -> dict:
+        self._corrupt = False
         try:
             with open(self._path, encoding="utf-8") as f:
                 st = json.load(f)
+            if not isinstance(st, dict) or not isinstance(st.get("book"), dict) or not isinstance(st["book"].get("cards"), dict):
+                raise ValueError("知识本结构无效")
         except FileNotFoundError:
             st = {}
         except Exception as exc:  # noqa: BLE001
-            self.log.warning(f"kaju_learn: book.json 读不了，重新开始: {exc}")
+            self._corrupt = True
+            self.log.warning(f"kaju_learn: book.json 损坏，进入只读模式: {exc}")
             st = {}
         st.setdefault("book", B.new_book())
         for k in ("cards", "wonders", "digests"):
@@ -174,13 +180,12 @@ class LearnMind:
             return {}
 
     def _save(self) -> None:
+        if self._corrupt:
+            return
         self._state["log"] = self._state["log"][-300:]
         self._state["done_docs"] = self._state["done_docs"][-400:]
         self._state["book"]["digests"] = self._state["book"]["digests"][-60:]
-        tmp = self._path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._state, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self._path)
+        H.atomic_json(self._path, self._state)
         self._save_lessons()
         self._dirty = False
 
@@ -205,10 +210,7 @@ class LearnMind:
         os.replace(tmp, self._lessons_path)
 
     def _save_vec(self) -> None:
-        tmp = self._vec_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._vec, f)
-        os.replace(tmp, self._vec_path)
+        H.atomic_json(self._vec_path, self._vec)
 
     @property
     def book(self) -> dict:
@@ -307,7 +309,10 @@ class LearnMind:
             vecs = await self._embed([t for _, _, t in chunk])
             if vecs is None:
                 break
-            for (cid, h, _), v in zip(chunk, vecs):
+            for (cid, h, text), v in zip(chunk, vecs):
+                current = B.get_live_exact(self.book, cid)
+                if not current or self._card_text(current) != text:
+                    continue
                 self._vec[cid] = [h, [round(float(x), 4) for x in v]]
                 done += 1
         if done or dead:
@@ -326,7 +331,7 @@ class LearnMind:
             if skip and c["id"] in skip:
                 continue
             got = self._vec.get(c["id"])
-            if not got:
+            if not got or got[0] != hashlib.sha1(self._card_text(c).encode()).hexdigest()[:10]:
                 continue
             sim = _cos(q[0], got[1])
             if sim >= threshold:
@@ -334,13 +339,13 @@ class LearnMind:
         out.sort(key=lambda x: -x[0])
         return out[:k]
 
-    async def _known_for(self, text: str, k: int = 8) -> str:
+    async def _known_for(self, text: str, k: int = 8) -> tuple[str, set[str]]:
         """抽取前给模型看的旧条目：提到名字的 + 意思近的。"""
         cards = B.relevant(self.book, text, k)
         ids = {c["id"] for c in cards}
         for _, c in await self._similar(text[:300], 4, float(self._cfg("embed.known_threshold", 0.55)), ids):
             cards.append(c)
-        return "\n".join(B.ref_line(c) for c in cards[:k + 2])
+        return "\n".join(B.ref_line(c) for c in cards[:k + 2]), {c["id"] for c in cards[:k + 2]}
 
     # ------------------------------------------------------------ background
     async def _loop(self) -> None:
@@ -409,7 +414,10 @@ class LearnMind:
             stats["wonder"] = await self._wonder_search(now)
             stats["content"] = await self._drain(now)
             if self._digest_due(now):
-                stats["digest"] = await self.digest(now)
+                try:
+                    stats["digest"] = await self.digest(now)
+                except RuntimeError as exc:
+                    self.log.warning(f"kaju_learn: 本轮睡前消化跳过: {exc}")
             stats["verify"] = await self.verify_facts(now)
             stats["lessons"] = await self.reflect(now)
             stats["jargon"] = await self.learn_jargon(now)
@@ -576,7 +584,7 @@ class LearnMind:
         labels = self.labels()
         before = "\n".join(self._fmt(r, labels) for r in prev)
         lines = "\n".join(self._fmt(r, labels, i + 1) for i, r in enumerate(batch))
-        known = await self._known_for(" ".join(self._chat_text(r) for r in rows))
+        known, refs = await self._known_for(" ".join(self._chat_text(r) for r in rows))
         place, how = self._place(chat, labels)
         data = B.parse_json(await self._ask(X.CHAT_SYSTEM, X.chat_prompt(place=place, before=before, lines=lines, known=known)))
         if data is None:
@@ -586,7 +594,8 @@ class LearnMind:
         ts = batch[-1]["ts"]
         items = self._checked_fixes(data.get("items") or [], batch)
         st = B.apply_items(self.book, items, {"how": how, "who": "", "chat": chat, "trust": 1},
-                           ts, self._day(ts), exclude=people, max_items=int(self._cfg("chat.max_items", 6)))
+                           ts, self._day(ts), exclude=people, max_items=int(self._cfg("chat.max_items", 6)),
+                           allowed_refs=refs, policy=self._policy())
         n = len(st["new"]) + len(st["more"])
         if n:
             self._note("chat", f"从{place}学到：" + "、".join(st["new"] + st["more"])
@@ -698,7 +707,7 @@ class LearnMind:
         if len(content) < 20 or content.startswith(("没读成", "没打开", "没看成")):
             return 0
         title = str(job.get("title") or "")
-        known = await self._known_for(title + " " + content[:1500])
+        known, refs = await self._known_for(title + " " + content[:1500])
         prompt = X.content_prompt(how=job.get("how", "看了一样东西"), title=title, meta=job.get("meta", ""),
                                   content=content, extra=job.get("extra", ""), known=known,
                                   limit=int(self._cfg("content.max_chars", 3500)),
@@ -711,7 +720,8 @@ class LearnMind:
         src = {"how": job.get("how", ""), "who": job.get("who", ""), "chat": job.get("chat", ""),
                "title": title[:40], "trust": trust}
         st = B.apply_items(self.book, data.get("items") or [], src, ts, self._day(ts),
-                           max_items=int(self._cfg("content.max_items", 6)))
+                           max_items=int(self._cfg("content.max_items", 6)),
+                           allowed_refs=refs, policy=self._policy())
         n = len(st["new"]) + len(st["more"])
         if n:
             self._note("content", f"{job.get('how', '')}《{title[:30]}》，学到：" + "、".join(st["new"] + st["more"]))
@@ -738,31 +748,102 @@ class LearnMind:
             return True
         return now - last > 36 * 3600  # 那个点机器人没开：过了一天半也理一次
 
+    def _policy(self):
+        defaults = G.LearnPolicy()
+        values = {}
+        for key in defaults.__dataclass_fields__:
+            section = "identity" if key in ("max_aliases", "alias_lookup_fallback") else "digest"
+            values[key] = self._cfg(f"{section}.{key}", getattr(defaults, key))
+        return G.LearnPolicy(**values)
+
+    def _commit(self, state, now, ctx=None):
+        if self._corrupt:
+            raise RuntimeError("book.json 损坏，已禁止写入")
+        old, new = self.book["cards"], state["book"]["cards"]
+        changed = {i for i in old.keys() | new.keys() if old.get(i) != new.get(i)}
+        root = os.path.join(self._dir, "history")
+        snapshot = H.write_snapshot(root, self._state, now)
+        if ctx:
+            H.write_records(root, snapshot, ctx.deltas, ctx.pending)
+        H.atomic_json(self._path, state)
+        self._state = state
+        for cid in changed:
+            self._vec.pop(cid, None)
+        try:
+            if changed:
+                self._save_vec()
+        except OSError as exc:
+            self.log.warning(f"kaju_learn: 向量缓存写入失败，读取时复核内容: {exc}")
+        try:
+            H.prune_snapshots(snapshot.parent, now)
+        except OSError as exc:
+            self.log.warning(f"kaju_learn: 快照清理失败: {exc}")
+
+    def undo_merge(self, delta):
+        state = deepcopy(self._state)
+        plan = H.plan_undo_merge(state["book"], delta)
+        H.apply_undo_merge(state["book"], plan)
+        self._commit(state, time.time())
+
+    def restore_snapshot(self, snap, mode="knowledge"):
+        self._commit(H.restore_snapshot(self._state, snap, mode), time.time())
+
     async def digest(self, now: float) -> dict:
+        if self._corrupt:
+            raise RuntimeError("book.json 损坏，已禁止消化")
+        baseline = deepcopy(self.book)
+        batches = []
         last = float(self._state.get("last_digest") or 0)
-        recent = sorted((c for c in B.live(self.book) if c["t1"] > last), key=lambda c: -c["t1"])
+        recent = sorted((c for c in B.live(baseline) if c["t1"] > last), key=lambda c: -c["t1"])
         size = int(self._cfg("digest.batch", 14))
-        total = {"merged": 0, "updated": 0, "links": 0, "wonders": 0, "aha": []}
         for i in range(0, min(len(recent), size * int(self._cfg("digest.max_batches", 4))), size):
             group = recent[i:i + size]
-            older = B.neighbors(self.book, group, int(self._cfg("digest.neighbors", 12)))
+            older = B.neighbors(baseline, group, int(self._cfg("digest.neighbors", 12)))
             ids = {c["id"] for c in group + older}
-            wonders = "；".join(w["q"] for w in self.book.get("wonders", []))
+            wonders = "；".join(w["q"] for w in baseline.get("wonders", []))
             prompt = X.digest_prompt(recent="\n".join(B.ref_line(c) for c in group),
                                      older="\n".join(B.ref_line(c) for c in older), wonders=wonders)
             data = B.parse_json(await self._ask(X.DIGEST_SYSTEM, prompt))
             if data is None:
                 self.log.warning("kaju_learn: 消化时模型没按 JSON 回")
                 continue
-            st = B.apply_digest(self.book, data, now, ids)
-            for k in ("merged", "updated", "links", "wonders"):
-                total[k] += st[k]
-            if st["aha"]:
-                total["aha"].append(st["aha"])
-        self._state["last_digest"] = now
-        self.book["digests"].append({"t": now, **{k: v for k, v in total.items()}})
-        self._note("digest", f"睡前理了理 {len(recent)} 样：合并 {total['merged']}、理顺 {total['updated']}、"
-                   f"新关系 {total['links']}、新的好奇 {total['wonders']}" + (f"；{total['aha'][0]}" if total["aha"] else ""))
+            batches.append((data, ids))
+        def _strip_usage(b: dict) -> dict:
+            out = deepcopy(b)
+            for c in (out.get("cards") or {}).values():
+                if isinstance(c, dict):
+                    c.pop("used", None)
+                    c.pop("last_used", None)
+            return out
+
+        if _strip_usage(self.book) != _strip_usage(baseline):
+            raise RuntimeError("消化期间知识本已变化，放弃旧提案")
+        state = deepcopy(self._state)
+        ctx = G.DigestContext()
+        policy = self._policy()
+        total = B.apply_batches(state["book"], batches, now, ctx=ctx, policy=policy)
+        # 保留消化等待期间实时聊天产生的 used / last_used 增量
+        for cid, cur_c in (self.book.get("cards") or {}).items():
+            base_c = (baseline.get("cards") or {}).get(cid)
+            if not base_c or not isinstance(cur_c, dict):
+                continue
+            delta_used = int(cur_c.get("used", 0)) - int(base_c.get("used", 0))
+            cur_last = float(cur_c.get("last_used", 0.0) or 0.0)
+            if delta_used > 0 or cur_last > float(base_c.get("last_used", 0.0) or 0.0):
+                tgt = B.get(state["book"], cid)
+                if tgt is not None:
+                    if delta_used > 0:
+                        tgt["used"] = int(tgt.get("used", 0)) + delta_used
+                    if cur_last > float(tgt.get("last_used", 0.0) or 0.0):
+                        tgt["last_used"] = cur_last
+        B.validate_digest(baseline, state["book"], ctx, policy)
+        state["last_digest"] = now
+        state["book"]["digests"] = (state["book"]["digests"] + [{"t": now, **total}])[-60:]
+        note = (f"睡前理了理 {len(recent)} 样：合并 {total['merged']}、理顺 {total['updated']}、"
+                f"新关系 {total['links']}、新的好奇 {total['wonders']}" + (f"；{total['aha'][0]}" if total["aha"] else ""))
+        state["log"] = (state["log"] + [{"t": now, "k": "digest", "x": note[:200]}])[-300:]
+        self._commit(state, now, ctx)
+        self.log.info(f"kaju_learn: {note}")
         return total
 
     # ------------------------------------------------------------ 3b. 自己总结教训（lessons.py，11-19）
@@ -927,6 +1008,8 @@ class LearnMind:
             except Exception as exc:  # noqa: BLE001
                 self.log.warning(f"kaju_learn: 核对「{c['name']}」出错 {type(exc).__name__}: {exc}")
                 break
+            if B.get_live_exact(self.book, c["id"]) is not c:
+                continue
             c["verified_t"] = now
             for it in data.get("不对") or []:
                 if not isinstance(it, dict):
@@ -944,7 +1027,7 @@ class LearnMind:
                     ok = B.bigram_overlap(fx, line["text"]) < 0.5 and await self._contradicts(fx, line["text"])
                 else:
                     ok = False
-                if ok and B.demote(c, fx, str(it.get("为什么") or ""), now):
+                if ok and B.get_live_exact(self.book, c["id"]) is c and B.demote(c, fx, str(it.get("为什么") or ""), now):
                     moved += 1
                     self._note("verify", f"核对「{c['name']}」：「{fx[:30]}」挪进拿不准（{str(it.get('为什么') or '')[:20]}）")
         self._state["verify_day"] = today
@@ -1062,7 +1145,10 @@ class LearnMind:
                 self.log.warning(f"kaju_learn: 学 {day} 的例句出错 {type(exc).__name__}: {exc}")
                 return st  # 这天下次再学
             got += PH.check(PH.parse(out), lines)
-        got = got[:int(self._cfg("phrases.per_day", 6))]
+        titles = tuple(set(labels.values()))
+        shape_policy = {k: self._cfg("phrases.shape_" + k, v) for k, v in PH.SHAPE_DEFAULTS.items()}
+        got = PH.diversify_candidates(got, PH.active(d), int(self._cfg("phrases.per_day", 6)),
+                                      policy=shape_policy, titles=titles)
         st["picked"] = len(got)
         if got:
             from kaju_core.voice import replyer
@@ -1072,7 +1158,8 @@ class LearnMind:
                 return st
             base = [b["line"] for b in replyer.load_bank()]
             d = PH.load(folder)  # 随读随写
-            st.update(PH.add(d, got, vecs, base, now, day, int(self._cfg("phrases.max_total", 200))))
+            st.update(PH.add(d, got, vecs, base, now, day, int(self._cfg("phrases.max_total", 200)),
+                             shape_policy=shape_policy, titles=titles))
         else:
             d = PH.load(folder)
         if day not in d["reflected"]:
@@ -1407,7 +1494,7 @@ class LearnMind:
         said = (event.get_message_str() if hasattr(event, "get_message_str") else event.message_str) or ""
         out = []
         for cid in event.get_extra("_kl_offered") or []:
-            c = B.get(self.book, cid)
+            c = B.get_live_exact(self.book, cid)
             if c is None or not B.mentioned(c, reply):
                 continue
             if B.mentioned(c, said) and not B.carries(c, reply, said):
@@ -1628,7 +1715,6 @@ class LearnMind:
         if action == "消化":
             async with self._lock:
                 st = await self.digest(time.time())
-                self._save()
             yield event.plain_result(f"理完了：{st}")
             return
         if action == "学":

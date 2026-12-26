@@ -11,7 +11,9 @@
 from __future__ import annotations
 
 from ..body import Answer, Request, Turn  # noqa: F401 — 只用在类型标注里
+from .chat_search import LogQuery, SearchResult, search_rows
 import asyncio
+import threading
 import datetime as dt
 import os
 import re
@@ -23,6 +25,7 @@ from kaju_core.life.diary import Diary  # noqa: E402
 from kaju_core.life.selffacts import SelfFacts  # noqa: E402
 
 PLUGIN_NAME = "astrbot_plugin_kaju_life"
+_SEARCH_SLOTS = threading.BoundedSemaphore(2)
 
 
 class LifeMind:
@@ -78,11 +81,55 @@ class LifeMind:
         if self._sec("daily").get("enable", True) and text:
             self.daily.note_reply(self._day_key(), event.unified_msg_origin, text)
 
-    def log_own(self, chat: str, text: str) -> None:
+    def log_own(self, chat: str, text: str, *, delivery_id="", origin="proactive", turn_id="") -> bool:
         """别的插件替她主动发出去的话（刷完 B 站私聊兄长……）也记进聊天记录，日记、心里话才看得到。chat：p<QQ> / g<群号>。"""
         text = re.sub(r"&&[^&\n]{1,40}&&", "", text or "").strip()
+        if origin == "follow_through" and not self.config.get("wave_1b", True):
+            return False
         if text and chat and self._sec("diary").get("enable", True):
-            self.diary._append_log({"c": chat, "u": "self", "n": "佳树", "x": text[:300]})
+            return self.diary._append_log({"c": chat, "u": "self", "n": "佳树", "x": text,
+                                           "delivery_id": delivery_id, "origin": origin, "turn_id": turn_id})
+        return False
+
+    def _search_logs(self, query):
+        # 超时取消协程不会停止工作线程。由线程持有配额直到读盘结束。
+        if not _SEARCH_SLOTS.acquire(blocking=False):
+            return SearchResult("error")
+        try:
+            cutoff = self._now() - dt.timedelta(days=query.days)
+            oldest = self._day_key(cutoff)
+            rows = []
+            for day in self.diary._log_days():
+                if day < oldest:
+                    continue
+                for r in self.diary._read_log(day):
+                    if r.get("c") != query.chat:
+                        continue
+                    if not r.get("ts"):
+                        try:
+                            at = dt.datetime.fromisoformat(day + "T" + r["t"]).replace(tzinfo=self._tz)
+                            if at.hour < self._start_hour():
+                                at += dt.timedelta(days=1)
+                            r["ts"] = at.timestamp()
+                        except (ValueError, TypeError, KeyError):
+                            continue
+                    if r["ts"] >= cutoff.timestamp():
+                        r["d"] = dt.datetime.fromtimestamp(r["ts"], self._tz).date().isoformat()
+                        rows.append(r)
+            return search_rows(rows, query)
+        finally:
+            _SEARCH_SLOTS.release()
+
+    async def search_chat_log_for(self, chat, keywords, speaker="", days=30):
+        cfg = self._sec("chat_search")
+        if not self.config.get("wave_1b", True) or not cfg.get("enable", True):
+            return SearchResult("error")
+        try:
+            query = LogQuery(chat, keywords, speaker, min(max(1, int(days)), int(cfg.get("max_days", 90))),
+                             int(cfg.get("max_hits", 8)), int(cfg.get("budget", 3000)))
+            return await asyncio.wait_for(asyncio.to_thread(self._search_logs, query), 2)
+        except (OSError, ValueError, TypeError, OverflowError, asyncio.TimeoutError):
+            return SearchResult("error")
 
     # ------------------------------------------------------------ 放进提示
     async def inject_self_facts(self, event: Turn, req: Request):

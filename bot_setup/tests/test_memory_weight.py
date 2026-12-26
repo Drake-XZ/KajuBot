@@ -13,15 +13,21 @@ os.environ.setdefault("KAJU_OWNER_QQ", "111111111")  # 测试里的假兄长（�
 import shutil
 import sqlite3
 import sys
+sys.dont_write_bytecode = True
+os.environ.pop("KAJU_DATA", None)
 import tempfile
 import zoneinfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGINS = os.path.join(os.path.dirname(HERE), "plugins")
-sys.path.insert(0, os.path.join(HERE, "stubs"))
+sys.path.insert(0, HERE)
+from test_memory_review import offline
+
+offline()
 sys.path.insert(0, PLUGINS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(PLUGINS)))  # 源码里的 kaju_core
-DATA = tempfile.mkdtemp()
+_temporary_data = tempfile.TemporaryDirectory()
+DATA = _temporary_data.name
 os.environ["STUB_DATA"] = DATA
 
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
@@ -181,7 +187,7 @@ for h, c, s, start, end in [
      ts("2026-10-30", "00:45"), ts("2026-10-30", "01:02")),
     (H_TRIVIAL, "群里在聊抽卡歪了，哆啦a梦发了表情包", f"chat_summary:{GROUP}", ts("2026-10-30", "22:00"), ts("2026-10-30", "22:01")),
     (H_FACT, "兄长大人在外地读书", f"person_fact:{OWNER}:aiocqhttp:{OWNER}", ts("2026-10-30", "22:00"), ts("2026-10-30", "22:00")),
-    (H_QUEEN, "来点作用吧希望佳树以后叫她女王大人，佳树答应了", f"chat_summary:{GROUP}", ts("2026-10-28", "17:14"), ts("2026-10-28", "17:20")),
+    (H_QUEEN, "来点作用吧希望佳树以后叫她女王大人，佳树答应了", f"chat_summary:g{GROUP}", ts("2026-10-28", "17:14"), ts("2026-10-28", "17:20")),
 ]:
     con.execute("INSERT INTO paragraphs VALUES (?,?,?,?,?,?,0)", (h, c, s, start, start, end))
 for ph, rh in [(H_SERIOUS, "r1" + "0" * 62), (H_SERIOUS, "r2" + "0" * 62), (H_TRIVIAL, "r3" + "0" * 62), (H_QUEEN, "r4" + "0" * 62)]:
@@ -198,6 +204,7 @@ class FakeMemorix:
         class MemSvc:
             async def protect(self, scope_key, query_or_hash, hours):
                 mx.calls.append(("protect", query_or_hash[:2], round(hours / 24)))
+                return {"success": True}
 
             async def reinforce(self, scope_key, query_or_hash):
                 mx.calls.append(("reinforce", query_or_hash[:2]))
@@ -259,7 +266,7 @@ async def main():
            {"a": 3, "b": 0, "d": 1, "e": 2})
     prot = sorted({c[1] for c in mx.calls if c[0] == "protect"})
     expect("serious + promise relations protected", prot, ["r1", "r2", "r4"])
-    expect("protected about a year", max(c[2] for c in mx.calls if c[0] == "protect"), 365)
+    expect("initial protection capped", max(c[2] for c in mx.calls if c[0] == "protect"), 7)
     expect("nothing forgotten yet", [c for c in mx.calls if c[0] == "delete"], [])
 
     # 同一件事过两小时又郑重说了一遍 → 不重复记，算加强
@@ -321,7 +328,7 @@ async def main():
     ev3 = AstrMessageEvent(sender=OWNER, text="还记得昨晚聊的吗")
     await mw.collect_offered(ev3, req3)
     expect("annotate serious hit", "（这是很郑重的事，要放在心上）" in req3.extra_user_content_parts[0].text, True)
-    expect("offered ids", [o["id"][:3] for o in ev3.get_extra("memory_weight_offered")], ["p:a", "p:b", "r:c"])
+    expect("offered ids", [o["id"][:3] for o in ev3.get_extra("memory_weight_offered")], ["p:a", "r:c"])
 
     # ---- 用上了：她说出了记忆里的话（不是对方这句里的词）
     later = ts("2026-10-31", "12:00")
@@ -394,10 +401,11 @@ async def main():
         mw._state["paras"][H_SERIOUS].update(_orig_para)
     mw._state["cue_chat"], mw._state["cue_last"] = {}, {}
 
-    # ---- 20 天后：琐碎的群聊摘要忘了，人物事实不删，郑重/用过的都在
-    far = now + 20 * DAY
+    # 有原话证据的群聊摘要至少保留 30 天，即使已经低于遗忘阈值。
+    expect("group evidence retained at day 20", (await mw.maintain(now + 20 * DAY))["forgotten"], 0)
+    far = now + 31 * DAY
     mx.calls.clear()
-    mw.load_memorix()
+    await mw.load_memorix()
     res = await mw.maintain(far)
     expect("forgot trivial summary", [c for c in mx.calls if c[0] == "delete"], [("delete", "execute", "bb")])
     expect("forgotten count", res["forgotten"], 1)
@@ -432,7 +440,7 @@ async def main():
     mw._ask = fade_ask
     half = now + 400 * DAY  # 情绪 0.6 + 想起过 1 次：细节半衰期 90×2×1.6 = 288 天
     mx.calls.clear()
-    mw.load_memorix()
+    await mw.load_memorix()
     mw.reindex()
     res = await mw.maintain(half)
     ps = mw._state["paras"]

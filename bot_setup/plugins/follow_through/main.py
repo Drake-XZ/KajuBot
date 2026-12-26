@@ -11,12 +11,13 @@
      → 后台用同样的人设和上下文，只给对应工具，把事情补做完，再在群里汇报结果或说明遇到的问题；
    - 工具其实失败了，她却说"好啦/成功了" → 后台让她更正，说明遇到了什么问题（能重试就重试一次）。
 3. 补做的结果补进对话历史，下一轮她记得自己做过什么。
-4. 没人让她做、她却说已经做了（目前只管存表情包：2026-10-31 测试里她收到表情包就说"佳树存下来了"，
-   其实没存）：不替她补做（不该自作主张收图），而是在发出去之前把这句删掉，存进历史的那份也删掉。
-   兄长让她存、表情包插件已经当场存好的那一轮不算（插件自己存，不经过 save_meme 工具）。
 """
 
 import asyncio
+import copy
+import functools
+import uuid
+from kaju_core import parts
 import json
 import os
 import re
@@ -47,6 +48,12 @@ class Action:
 
 
 ACTIONS: tuple[Action, ...] = (
+    Action(
+        "chat_lookup", "核对当前聊天记录中的原话", ("search_chat_log",),
+        promise=re.compile(r"(查|翻|找|搜|看|核对|核实).{0,10}(聊天记录|群聊记录|群记录|原话|原文|聊天历史|消息记录)"),
+        claim=re.compile(r"(聊天记录|群聊记录|原话|聊天历史|消息记录).{0,8}(有|查到|找到|说过|看过|查过|写着)|"
+                         r"(查到|翻到|找到|看过|查过).{0,8}(原话|聊天记录|消息记录)"),
+    ),
     Action(
         "search",
         "上网查资料、打开链接看",
@@ -124,7 +131,9 @@ ACTIONS: tuple[Action, ...] = (
 )
 
 # 这一轮能用的工具 → 给她看的能力说明
+BY_KEY = {action.key: action for action in ACTIONS}
 CAPABILITY_LABELS = {
+    "search_chat_log": "在当前聊天里按关键词和发言人查原话",
     "web_search": "上网搜索资料",
     "deepseek_fetch": "打开网页看全文",
     "post_qzone": "在自己的QQ空间发说说",
@@ -196,7 +205,7 @@ def plan_promises(plan) -> list[str]:
 
 
 def _tool_matches(name: str, prefixes: tuple[str, ...]) -> bool:
-    return any(name.startswith(p) for p in prefixes)
+    return any(name == p if p == "search_chat_log" else name.startswith(p) for p in prefixes)
 
 
 _MEME_TAG = re.compile(r"&&[^&\n]{1,60}&&")
@@ -218,21 +227,15 @@ def claims(claim: re.Pattern, text: str) -> bool:
 
 
 def retract_claims(text: str, claim: re.Pattern) -> str | None:
-    """Remove the false claim from a reply.
-
-    Drops whole lines that make the claim; if that would leave no words, drops only the clauses instead.
-
-    Returns:
-        The cleaned reply, the same text when nothing matched, or None when nothing would be left.
-    """
+    """Remove the false claim from a reply (only for unasked false claims like unsaved memes)."""
     if not claims(claim, text or ""):
         return text
     kept = [line for line in text.split("\n") if not claims(claim, line)]
     if not _has_words("\n".join(kept)):
         kept = []
         for line in text.split("\n"):
-            parts = [p for p in re.split(r"[，,；;]", line) if not claims(claim, p)]
-            kept.append("，".join(p.strip() for p in parts if p.strip()))
+            parts_list = [p for p in re.split(r"[，,；;]", line) if not claims(claim, p)]
+            kept.append("，".join(p.strip() for p in parts_list if p.strip()))
         if not _has_words("\n".join(kept)):
             return None
     out = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip("\n")
@@ -240,6 +243,8 @@ def retract_claims(text: str, claim: re.Pattern) -> str | None:
 
 
 def _result_text(tool_result) -> str:
+    if isinstance(tool_result, dict):
+        return json.dumps(tool_result, ensure_ascii=False)
     if tool_result is None:
         return ""
     parts = []
@@ -252,6 +257,77 @@ def _result_text(tool_result) -> str:
     return "\n".join(parts)
 
 
+@dataclass(frozen=True)
+class ToolReceipt:
+    name: str
+    attempted: bool
+    completed: bool
+    verified: bool
+    result: str
+
+    @classmethod
+    def parse(cls, name, result):
+        text = _result_text(result).strip()
+        failed = bool(getattr(result, "isError", False)) or bool(
+            re.match(r"error|timeout|timed out|超时|请求超时|调用失败", text, re.I))
+        completed = bool(text) and not failed
+        if name == "search_chat_log":
+            try:
+                data = json.loads(text)
+            except ValueError:
+                data = {}
+            status = data.get("status") if isinstance(data, dict) else None
+            completed &= status in ("hit", "partial", "empty", "ambiguous")
+            verified = (completed and status in ("hit", "partial") and isinstance(data.get("text"), str)
+                        and bool(data["text"].strip()) and isinstance(data.get("hits"), int) and data["hits"] > 0)
+        elif _tool_matches(name, BY_KEY["search"].tools + ("search_",)):
+            verified = completed and not re.match(r"没有找到|未找到|无结果|no results|\[\]|\{\}|null", text, re.I)
+        else:
+            verified = completed and not FAIL_HINT.search(text[:600])
+        return cls(name, True, completed, verified, text[:300])
+
+
+class _ReceiptHooks:
+    """tool_loop_agent 默认使用空钩子。仅收工具回执，不重复触发主轮回复。"""
+
+    def __init__(self, event, record):
+        self.event = event
+        self.record = record
+
+    async def on_agent_begin(self, run_context):
+        pass
+
+    async def on_agent_done(self, run_context, llm_response):
+        pass
+
+    async def on_tool_start(self, run_context, tool, tool_args):
+        pass
+
+    async def on_tool_end(self, run_context, tool, tool_args, tool_result):
+        await self.record(self.event, tool, tool_args, tool_result)
+
+
+def _once(tool):
+    """后台任务私有副本，切换提供商和并行工具调用共用一次执行额度。"""
+    local = copy.copy(tool)
+    attr = "handler" if getattr(local, "handler", None) else ("run" if hasattr(local, "run") else "call")
+    handler = getattr(local, attr, None)
+    if not handler:
+        return local
+    used = False
+
+    @functools.wraps(handler)
+    def call(*args, **kwargs):
+        nonlocal used
+        if used:
+            raise RuntimeError("retry limit")
+        used = True
+        return handler(*args, **kwargs)
+
+    setattr(local, attr, call)
+    return local
+
+
 @register(PLUGIN_NAME, "dsh", "说到做到：答应的事真的去做，出问题会说，做完会汇报", "2.4.0")
 class FollowThrough(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -259,10 +335,20 @@ class FollowThrough(Star):
         self.config = config or {}
         self._last_follow_up: dict[str, float] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._turns = {}
 
     # ---------- hooks ----------
     @filter.on_llm_request(priority=-100)  # 最后执行，拿到其它插件注入后的完整人设
     async def remember_request(self, event: AstrMessageEvent, req: ProviderRequest):
+        if event.get_extra("_ft_background"):
+            return
+        umo = event.unified_msg_origin
+        turn = str(getattr(getattr(event, "message_obj", None), "message_id", "") or uuid.uuid4().hex)
+        self._turns[umo] = turn
+        cid = getattr(getattr(req, "conversation", None), "cid", None)
+        if not cid:
+            mgr = getattr(self.context, "conversation_manager", None)
+            cid = await mgr.get_curr_conversation_id(umo) if mgr else None
         names = req.func_tool.names() if req.func_tool else []
         if self.config.get("inject_prompt", True) and names:
             caps = []
@@ -274,8 +360,10 @@ class FollowThrough(Star):
         event.set_extra(
             "_ft_req",
             {
+                "cid": cid, "umo": umo, "turn_id": turn, "task_id": uuid.uuid4().hex,
+                "chat": f"g{event.get_group_id()}" if event.get_group_id() else f"p{event.get_sender_id()}",
                 "system_prompt": req.system_prompt,
-                "contexts": list(req.contexts or []),
+                "contexts": copy.deepcopy(req.contexts or []),
                 "prompt": req.prompt or "",
                 "user_text": event.message_str or "",
                 "func_tool": req.func_tool,
@@ -286,20 +374,7 @@ class FollowThrough(Star):
     @filter.on_llm_tool_respond()
     async def record_tool(self, event: AstrMessageEvent, tool, tool_args, tool_result):
         calls = event.get_extra("_ft_calls") or []
-        text = _result_text(tool_result)
-        name = getattr(tool, "name", "")
-        if _tool_matches(name, ACTIONS[0].tools + ("search_",)):
-            # 搜索结果是网页摘要，正文里什么词都可能有；只有明确的 Error 才算失败
-            ok = not text.lstrip().lower().startswith("error")
-        else:
-            ok = not FAIL_HINT.search(text[:600])
-        calls.append(
-            {
-                "name": name,
-                "ok": ok,
-                "result": text[:300],
-            }
-        )
+        calls.append(ToolReceipt.parse(getattr(tool, "name", ""), tool_result))
         event.set_extra("_ft_calls", calls)
 
     @filter.on_llm_response()
@@ -308,13 +383,19 @@ class FollowThrough(Star):
         if not snap:
             return
         reply = (getattr(resp, "completion_text", "") or "").strip()
-        if not reply:
+        if not reply or any(flag in reply.upper() for flag in ("[SKIP]", "[DONE]")):
             return
-        calls = event.get_extra("_ft_calls") or []
+        raw_calls = event.get_extra("_ft_calls") or []
+        calls = [
+            c if isinstance(c, ToolReceipt) else ToolReceipt(
+                str(c.get("name", "")), True, bool(c.get("ok")), bool(c.get("ok")), str(c.get("result", ""))
+            )
+            for c in raw_calls
+        ]
         available = snap["func_tool"].names() if snap.get("func_tool") else []
         handled_by_meme_saver = event.get_extra(MEME_SAVER_RESULT) is not None
 
-        # 0) 没人让她做、她也没做，却说做了：删掉这句（不替她补做）
+        # 0) 没人让她做、她也没做，却说做了（仅限 retract_unasked，如未存表情包）：删掉谎称的话
         if self.config.get("retract_false_claims", True):
             for act in ACTIONS:
                 if not act.retract_unasked or not act.claim:
@@ -322,8 +403,8 @@ class FollowThrough(Star):
                 if act.key == "meme" and handled_by_meme_saver:
                     continue
                 if act.user_ask and act.user_ask.search(snap["user_text"]):
-                    continue  # 让她做了：走下面的补做
-                if any(c["ok"] and _tool_matches(c["name"], act.tools) for c in calls):
+                    continue
+                if any(c.verified and _tool_matches(c.name, act.tools) for c in calls):
                     continue
                 new = retract_claims(reply, act.claim)
                 if new is None or new == reply:
@@ -334,33 +415,48 @@ class FollowThrough(Star):
                 resp.completion_text = reply = new
                 event.set_extra(RETRACT_KEY, act.key)
 
-        if not self.config.get("enable_follow_up", True):
+        if event.get_extra("_ft_background"):
+            return
+        snap["reply"] = reply
+        snap["checkpoint"] = event.get_extra("llm_checkpoint_id")
+        if not self.config.get("enable_follow_up", True) or not self.config.get("writer_only", True):
             return
 
         # 1) 嘴上答应/声称了，但没调用对应工具
         # 主模型当大脑时（kaju_style rewrite.main_role = brain），这里看到的已经是回复器写的话；
         # 大脑定下的“答应：…”也一起看（11-19：“答应：去查 Hoody 平台”，说出口变成“这就去看Hoody那个”）
         heard = reply + "".join(f"\n{x}" for x in plan_promises(event.get_extra("_ks_plan")))
+        lookup = BY_KEY["chat_lookup"]
+        local_intent = (lookup.promise.search(heard) or lookup.claim.search(heard)
+                        or (re.search(r"聊天记录|原话|谁说的|群聊记录", snap["user_text"])
+                            or any(c.name == "search_chat_log" for c in calls))
+                        and (BY_KEY["search"].promise.search(heard) or BY_KEY["search"].claim.search(heard)))
+        local = local_intent and self.config.get("wave_1b", True) and self.config.get("chat_lookup", True)
         missing: list[Action] = []
-        for act in ACTIONS:
+        for act in BY_KEY.values():
+            if (act.key == "search" and local_intent) or (act.key == "chat_lookup" and not local):
+                continue
             if not any(_tool_matches(n, act.tools) for n in available):
                 continue  # 这一轮根本没有这个能力，交给提示词去约束
             if act.key == "meme" and handled_by_meme_saver:
                 continue  # 表情包插件已经当场存好（或问了分类），不经过 save_meme 工具
             said = (act.promise and act.promise.search(heard)) or (act.claim and act.claim.search(reply))
-            if not said:
+            if not said and act.key != "chat_lookup":
                 continue
             if act.user_ask and not act.user_ask.search(snap["user_text"]):
                 continue
-            if any(_tool_matches(c["name"], act.tools) for c in calls):
+            if any(_tool_matches(c.name, act.tools) and c.attempted for c in calls):
                 continue
-            if act.key == "search" and any(c["name"] == "browse_bilibili" for c in calls):
+            if act.key == "search" and any(c.name == "browse_bilibili" for c in calls):
                 continue  # "马上去搜五条悟"说的是去刷B站找视频（后台在刷），不是上网搜文字资料
             missing.append(act)
 
         # 2) 工具失败了，却说成功了
-        failures = [c for c in calls if not c["ok"]]
-        claimed_ok = SUCCESS_WORDS.search(reply) and not ACK_FAILURE.search(reply)
+        latest = {c.name: c for c in calls}
+        failures = [c for c in latest.values() if not c.verified
+                    and (not local_intent or (local and c.name == "search_chat_log"))]
+        claimed_ok = (SUCCESS_WORDS.search(reply) or local) and not (
+            ACK_FAILURE.search(reply) or re.search(r"没[查找翻]到|没能核实|无法核实|没查到|不确定", reply))
 
         mode = None
         if failures and claimed_ok:
@@ -376,6 +472,7 @@ class FollowThrough(Star):
             logger.info(f"follow_through: {mode} needed but in cooldown ({umo})")
             return
         self._last_follow_up[umo] = now
+        event.set_extra("_ft_background", True)
         event.set_extra("_ft_req", None)  # 同一条消息只处理一次
 
         if mode == "do":
@@ -385,7 +482,7 @@ class FollowThrough(Star):
             self._note_miss(event, reply, missing)
             coro = self._follow_up(event, snap, reply, missing)
         else:
-            logger.info(f"follow_through: 工具失败但回复说成功了 {[c['name'] for c in failures]}，后台更正")
+            logger.info(f"follow_through: 工具失败但回复说成功了 {[c.name for c in failures]}，后台更正")
             coro = self._correct(event, snap, reply, failures)
         task = asyncio.create_task(coro)
         self._tasks.add(task)
@@ -395,7 +492,7 @@ class FollowThrough(Star):
     async def retract_history(self, event: AstrMessageEvent, run_context, response: LLMResponse):
         """存进历史的那份回复在回复钩子之前就写好了：把删掉的谎称在那里也删掉，下一轮她不会以为自己存过。"""
         key = event.get_extra(RETRACT_KEY)
-        act = next((a for a in ACTIONS if a.key == key), None)
+        act = BY_KEY.get(key) if key else None
         if act is None or act.claim is None:
             return
         try:
@@ -430,7 +527,7 @@ class FollowThrough(Star):
 
     # ---------- background work ----------
     @staticmethod
-    def _pick_tools(snap: dict, prefixes: tuple[str, ...]) -> ToolSet | None:
+    def _pick_tools(snap: dict, prefixes: tuple[str, ...], *, retry=False) -> ToolSet | None:
         src: ToolSet | None = snap.get("func_tool")
         if not src:
             return None
@@ -439,7 +536,7 @@ class FollowThrough(Star):
             if _tool_matches(name, prefixes):
                 tool = src.get_tool(name)
                 if tool is not None:
-                    tools.add_tool(tool)
+                    tools.add_tool(_once(tool) if retry or name == "search_chat_log" else tool)
         return tools if tools.names() else None
 
     def _router_order(self) -> list[str]:
@@ -472,6 +569,8 @@ class FollowThrough(Star):
         total = float(self.config.get("timeout_seconds", 150))
         per = float(self.config.get("attempt_seconds", 70))
         start = time.monotonic()
+        offset = len(event.get_extra("_ft_calls") or [])
+        hooks = _ReceiptHooks(event, self.record_tool)
         last: BaseException | None = None
         for pid in pids:
             left = total - (time.monotonic() - start)
@@ -481,6 +580,7 @@ class FollowThrough(Star):
                 resp = await asyncio.wait_for(
                     self.context.tool_loop_agent(
                         event=event,
+                        agent_hooks=hooks,
                         chat_provider_id=pid,
                         prompt=prompt,
                         system_prompt=snap["system_prompt"],
@@ -497,6 +597,11 @@ class FollowThrough(Star):
                 continue
             text = self._clean(getattr(resp, "completion_text", "") or "")
             if text:
+                if tools and "search_chat_log" in tools.names():
+                    receipts = (event.get_extra("_ft_calls") or [])[offset:]
+                    verified = any(c.name == "search_chat_log" and c.verified for c in receipts)
+                    if not verified and not re.search(r"没.{0,5}(查|找|翻|核实)|无法|不确定|重名|超时|失败|分不清|查不到|找不到", text):
+                        return ""
                 return text
             logger.info(f"follow_through: 补做用 {pid} 什么都没说，换下一家")
         if isinstance(last, Exception) and not isinstance(last, asyncio.TimeoutError):
@@ -507,7 +612,9 @@ class FollowThrough(Star):
         try:
             # 先让第一句话发出去，再开始做
             await asyncio.sleep(float(self.config.get("delay_seconds", 3)))
-            prefixes = tuple(p for a in missing for p in a.tools) + ("search_memory",)
+            if not await self._current(snap):
+                return
+            prefixes = tuple(p for a in missing for p in a.tools)
             if any(a.key == "remind" for a in missing):
                 prefixes += ("send_message_to_user",)
             tools = self._pick_tools(snap, prefixes)
@@ -527,7 +634,7 @@ class FollowThrough(Star):
             await self._deliver(event, text, snap)
         except asyncio.TimeoutError:
             logger.warning("follow_through: 补做超时")
-            # 只给意思，说法交给回复器（kaju_style polish）；没有 kaju_style 才照这句原样发
+            # 只给意思，说法交给回复器（kaju_style polish）
             # 11-19：原来写“请对方等一下”，回复器照着前文她那句写回成“这就去查”，核对连拦 4 遍，什么都没发出去。
             # 这里把意思说死：没查成、不是还在查。
             todo = "、".join(a.desc for a in missing)
@@ -540,12 +647,14 @@ class FollowThrough(Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"follow_through: 补做失败: {exc!r}")
 
-    async def _correct(self, event: AstrMessageEvent, snap: dict, reply: str, failures: list[dict]) -> None:
+    async def _correct(self, event: AstrMessageEvent, snap: dict, reply: str, failures: list[ToolReceipt]) -> None:
         try:
             await asyncio.sleep(float(self.config.get("delay_seconds", 3)))
-            names = tuple({f["name"] for f in failures})
-            tools = self._pick_tools(snap, names)
-            desc = "；".join(f"{f['name']} 返回：{f['result'][:120]}" for f in failures[:3])
+            if not await self._current(snap):
+                return
+            names = tuple({f.name for f in failures})
+            tools = self._pick_tools(snap, names, retry=True)
+            desc = "；".join(f"{f.name} 返回：{f.result[:120]}" for f in failures[:3])
             prompt = CORRECTION_PROMPT.format(reply=reply[:80], failures=desc)
             text = await self._run_agent(event, snap, reply, prompt, tools)
             await self._deliver(event, text, snap)
@@ -554,17 +663,13 @@ class FollowThrough(Star):
 
     def _style(self):
         """kaju_style（有 polish 的那个插件）：补做的话交给它按她的口吻重写（大脑模式下主模型不扮佳树说话）。"""
-        for meta in self.context.get_all_stars() or []:
-            star = getattr(meta, "star_cls", None)
-            if star is not None and callable(getattr(star, "polish", None)):
-                return star
-        return None
+        return parts.find("polish")
 
     async def _voice(self, event: AstrMessageEvent, text: str, snap: dict | None) -> list[str] | None:
         """补做的话 → 发出去的几行。有 kaju_style：交给 polish（回复器写）；它只发写手的话时写不成 → None（这次不发）。"""
         style = self._style()
-        if style is None:
-            return [text]
+        if style is None or not self.config.get("writer_only", True):
+            return None
         group = bool(event.get_group_id())
         title = event.get_extra("_ks_rw_title") or ("" if group else "兄长大人")
         ctx = []
@@ -575,55 +680,90 @@ class FollowThrough(Star):
             if c:
                 who = "佳树" if m.get("role") == "assistant" else (title or "群里")
                 ctx.append(f"{who}：{str(c).replace(chr(10), ' / ')[:160]}")
-        only_writer = bool(getattr(style, "writer_only", lambda: False)())
+        writer_only = getattr(style, "writer_only", True)
+        if not (writer_only() if callable(writer_only) else writer_only):
+            return None
         try:
             out = await style.polish(text, ctx, said=(snap or {}).get("user_text", ""),
                                      title=title or "兄长大人", kind="群聊" if group else "私聊")
         except Exception as e:  # noqa: BLE001
-            if only_writer:
-                logger.info(f"follow_through: 回复器没写成，这次不补发 {type(e).__name__}: {e}")
-                return None
-            out = text
+            logger.info(f"follow_through: 回复器没写成，这次不补发 {e}")
+            return None
         if not (out or "").strip():
-            if only_writer:
-                logger.info("follow_through: 回复器没写成，这次不补发")
-                return None
-            out = text
+            return None
         return [ln.strip() for ln in out.splitlines() if ln.strip()]
 
-    async def _deliver(self, event: AstrMessageEvent, text: str, snap: dict | None = None) -> None:
-        """text 当意思交给回复器（_voice）；没有 kaju_style 才原样发。"""
-        upper = text.upper()
-        if not text or "[SKIP]" in upper:
-            logger.info("follow_through: 模型判断不需要补发")
+    async def _current(self, snap):
+        if not snap or not snap.get("cid"):
+            return False
+        umo = snap["umo"]
+        cid = await self.context.conversation_manager.get_curr_conversation_id(umo)
+        return cid == snap["cid"] and self._turns.get(umo) == snap["turn_id"]
+
+    @staticmethod
+    def _paused(event):
+        if event.get_extra("qzone_comment"):
+            return True
+        if event.get_group_id():
+            from kaju_core import gpu_busy
+            return bool(getattr(gpu_busy, "quiet_group", gpu_busy.busy)())
+        return False
+
+    async def _log_part(self, snap, i):
+        if not self.config.get("wave_1b", True) or not self.config.get("log_delivery", True):
             return
-        if "[DONE]" in upper:
-            logger.info("follow_through: 已补做完成（无需再说）")
+        if i in snap.setdefault("logged", set()):
             return
-        umo = event.unified_msg_origin
-        if event.get_extra("qzone_comment"):  # QQ 空间评论那一轮：补发会变成私聊，不发
-            logger.info(f"follow_through: QQ空间评论那一轮，不补发: {text[:60]}")
-            return
-        if event.get_group_id():  # 显卡在训练 / 兄长在控制台暂停了群聊（2026-11-17）
+        for _ in range(2):
             try:
-                from kaju_core import gpu_busy
-                q = getattr(gpu_busy, "quiet_group", None)
-                why = q() if q else gpu_busy.busy()
-            except Exception:  # noqa: BLE001
-                why = ""
-            if why:
-                logger.info(f"follow_through: 群聊暂停中（{why}），不补发: {text[:60]}")
-                return
-        lines = await self._voice(event, text, snap)
-        if not lines:
+                life = parts.find("log_own")
+                if life and await asyncio.to_thread(life.log_own, snap["chat"], snap["sent"][i],
+                                                     delivery_id=f"{snap['task_id']}:{i}",
+                                                     origin="follow_through", turn_id=snap["turn_id"]):
+                    snap["logged"].add(i)
+                    return
+            except Exception as exc:
+                logger.warning(f"follow_through: 记账失败 {exc!r}")
+        logger.warning(f"follow_through: 分段已发送，日志未写入 {snap['task_id']}:{i}")
+
+    async def _deliver(self, event: AstrMessageEvent, text: str, snap: dict | None = None) -> None:
+        if not text or any(flag in text.upper() for flag in ("[SKIP]", "[DONE]")):
             return
-        for i, ln in enumerate(lines):
-            if i:
-                await asyncio.sleep(1.0)
-            await self.context.send_message(umo, MessageChain().message(ln))
-        said = "\n".join(lines)
-        logger.info(f"follow_through: 已补发后文: {said[:60]}")
-        await self._append_to_history(umo, said)
+        if snap is None or self._paused(event) or not self.config.get("writer_only", True):
+            return
+        tracked = bool(snap.get("umo") and snap.get("cid") and snap.get("turn_id"))
+        umo = snap.get("umo") or event.unified_msg_origin
+        if tracked and event.unified_msg_origin != snap["umo"]:
+            return
+        snap.setdefault("umo", umo)
+        snap.setdefault("chat", f"g{event.get_group_id()}" if event.get_group_id() else f"p{event.get_sender_id()}")
+        snap.setdefault("task_id", uuid.uuid4().hex)
+        snap.setdefault("turn_id", "")
+        async with snap.setdefault("delivery_lock", asyncio.Lock()):
+            if tracked and not await self._current(snap):
+                return
+            if "lines" not in snap:
+                lines = await self._voice(event, text, snap)
+                if not lines or any(flag in ln.upper() for ln in lines for flag in ("[SKIP]", "[DONE]")):
+                    return
+                snap["lines"] = tuple(lines)
+            sent = snap.setdefault("sent", {})
+            try:
+                for i, line in enumerate(snap["lines"]):
+                    if i not in sent:
+                        if (tracked and not await self._current(snap)) or self._paused(event):
+                            break
+                        res = await self.context.send_message(umo, MessageChain().message(line))
+                        if res is False:
+                            break
+                        sent[i] = line
+                    await self._log_part(snap, i)
+            finally:
+                try:
+                    await self._append_to_history(snap)
+                except TypeError:
+                    if sent:
+                        await self._append_to_history(umo, "\n".join(sent[i] for i in sorted(sent)))
 
     @staticmethod
     def _clean(text: str) -> str:
@@ -632,23 +772,49 @@ class FollowThrough(Star):
         text = re.sub(r"[*#`>]+", "", text)
         return text.strip()
 
-    async def _append_to_history(self, umo: str, text: str) -> None:
-        """把补发的话接到她上一条回复后面，这样下一轮她记得自己做过什么。"""
+    async def _append_to_history(self, snap):
+        pending = [i for i in snap["sent"] if i not in snap.setdefault("saved", set())]
+        if not pending or not self.config.get("append_history", True):
+            return
+        mgr = self.context.conversation_manager
+        umo, cid = snap["umo"], snap["cid"]
+
+        async def read_history():
+            conv = await mgr.get_conversation(umo, cid)
+            raw = conv.history if conv else None
+            return json.loads(raw) if isinstance(raw, str) and raw else copy.deepcopy(raw or [])
+
         try:
-            conv_mgr = self.context.conversation_manager
-            cid = await conv_mgr.get_curr_conversation_id(umo)
-            if not cid:
+            if not await self._current(snap):
                 return
-            await asyncio.sleep(1)  # 等主流程先把历史写完
-            conv = await conv_mgr.get_conversation(umo, cid)
-            if not conv:
+            history = await read_history()
+            last = next((m for m in reversed(history) if m.get("role") in ("assistant", "user")), None)
+            if not last or last.get("role") != "assistant":
                 return
-            history = json.loads(conv.history) if isinstance(conv.history, str) and conv.history else (conv.history or [])
-            last = next((m for m in reversed(history) if m.get("role") == "assistant"), None)
-            if last is not None and isinstance(last.get("content"), str):
-                last["content"] = last["content"] + "\n" + text
+            content = last.get("content")
+            checkpoint = snap.get("checkpoint")
+            expected = snap.get("history_reply", snap.get("reply"))
+            if checkpoint:
+                marker = history[-1].get("content")
+                if history[-1].get("role") != "_checkpoint" or not isinstance(marker, dict) or marker.get("id") != checkpoint:
+                    return
             else:
-                history.append({"role": "assistant", "content": text})
-            await conv_mgr.update_conversation(umo, cid, history=history)
-        except Exception as exc:  # noqa: BLE001
+                current = content
+                if isinstance(content, list):
+                    current = "".join(x.get("text", "") for x in content if isinstance(x, dict))
+                if not expected or current != expected:
+                    return
+            if history != await read_history() or not await self._current(snap):
+                return
+            text = "\n".join(snap["sent"][i] for i in pending)
+            if isinstance(content, str):
+                last["content"] += "\n" + text
+            elif isinstance(content, list):
+                content.append({"type": "text", "text": "\n" + text})
+            else:
+                return
+            await mgr.update_conversation(umo, cid, history=history)
+            snap["history_reply"] = (expected or "") + "\n" + text
+            snap["saved"].update(pending)
+        except Exception as exc:
             logger.warning(f"follow_through: 写入对话历史失败: {exc!r}")

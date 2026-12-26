@@ -107,10 +107,125 @@
         "description": "回复器提示里放几句她以前说过的话当例子（kaju_data/self/kaju_style/replyer_bank.json；0 = 不放）",
         "default": 5
       },
+      "structure_enabled": {
+        "type": "bool",
+        "description": "启用结构多样性选例与多形态兜底总开关（关闭可一键回滚到旧选例路径）",
+        "default": true
+      },
+      "replyer_diversity": {
+        "type": "bool",
+        "description": "启用例句结构多样性重排",
+        "default": true
+      },
+      "replan_verify": {
+        "type": "bool",
+        "description": "重想时识别需要核实的聊天记录",
+        "default": true
+      },
+      "replan_chat_lookup": {
+        "type": "bool",
+        "description": "只读查询当前群的聊天记录",
+        "default": true
+      },
+      "replan_web_lookup": {
+        "type": "bool",
+        "description": "预留联网核实开关，本版本不访问网页",
+        "default": false
+      },
+      "replyer_embed_timeout": {
+        "type": "float",
+        "description": "选例向量请求的超时秒数",
+        "default": 1.5
+      },
+      "replyer_fallback_group": {
+        "type": "string",
+        "description": "群聊兜底模式",
+        "default": "pool",
+        "options": [
+          "none",
+          "pool",
+          "legacy"
+        ]
+      },
+      "replyer_fallback_private": {
+        "type": "string",
+        "description": "私聊兜底模式",
+        "default": "legacy",
+        "options": [
+          "none",
+          "pool",
+          "legacy"
+        ]
+      },
+      "replyer_adaptive_floor": {
+        "type": "bool",
+        "description": "将最低相关度提高到首轮合格候选的带宽下界",
+        "default": false
+      },
+      "replyer_novel_max": {
+        "type": "int",
+        "description": "每批原作例句上限",
+        "default": 2
+      },
+      "replyer_top_n": {
+        "type": "int",
+        "description": "按相关度保留的候选条数",
+        "default": 40
+      },
+      "replyer_bandwidth": {
+        "type": "float",
+        "description": "每步允许低于最高合格余弦分的幅度",
+        "default": 0.1
+      },
+      "replyer_shape_max": {
+        "type": "int",
+        "description": "每批同一强骨架的例句上限",
+        "default": 2
+      },
+      "replyer_shape_penalty": {
+        "type": "float",
+        "description": "同批例句结构相似度的扣分系数",
+        "default": 0.12
+      },
+      "replyer_history_penalty": {
+        "type": "float",
+        "description": "例句与近期回复结构相似度的扣分系数",
+        "default": 0.1
+      },
+      "replyer_id_penalty": {
+        "type": "float",
+        "description": "最近三轮已使用例句的扣分系数",
+        "default": 0.06
+      },
+      "shape_retry": {
+        "type": "string",
+        "description": "高风险结构重写模式",
+        "default": "log",
+        "options": [
+          "off",
+          "log",
+          "on"
+        ]
+      },
+      "shape_window": {
+        "type": "int",
+        "description": "结构重复检测窗口，含当前候选",
+        "default": 8
+      },
+      "shape_streak_high": {
+        "type": "int",
+        "description": "连续重复多少次判为高风险",
+        "default": 4
+      },
+      "shape_density_high": {
+        "type": "int",
+        "description": "窗口填满后重复多少次判为高风险",
+        "default": 6
+      },
       "replyer_example_min": {
         "type": "float",
-        "description": "例子和对方这句至少多像才放（bge-m3 余弦；11-19 起只拿对方这句去比，11-30 提到 0.62 避免不相关的老例句混进来）",
-        "default": 0.62
+        "description": "例句与当前消息的最低余弦相似度",
+        "default": 0.52
       },
       "replyer_live_max": {
         "type": "int",

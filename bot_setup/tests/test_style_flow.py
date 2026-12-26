@@ -109,7 +109,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
               patch.object(omni, "_openai_chat", return_value="佳树在听呢") as call):
             text, info = await replyer.reply("群聊", "555学长", [], PLAN, {}, how="插话")
         self.assertEqual(text, "佳树在听呢")
-        self.assertIn("王家状学长辛苦啦", info["examples"][0])
+        pool = replyer.STYLE_EXAMPLES["群聊"]
+        pool_lines = {pool["line"]} if isinstance(pool, dict) else {x["line"] for x in pool}
+        self.assertIn(info["examples"][0], pool_lines)
         self.assertNotIn("。", info["examples"][0])
         self.assertIn(info["examples"][0], call.call_args.args[1][0]["content"])
         self.assertIn("当前发言人：555学长", call.call_args.args[1][1]["content"])

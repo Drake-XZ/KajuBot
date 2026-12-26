@@ -12,6 +12,7 @@ import os
 os.environ.setdefault("KAJU_OWNER_QQ", "111111111")  # 测试里的假兄长（代码兜底读这个环境变量）
 import shutil
 import sys
+sys.dont_write_bytecode = True
 import tempfile
 import time
 import zoneinfo
@@ -48,7 +49,31 @@ def run(coro):
     return asyncio.get_event_loop().run_until_complete(coro)
 
 
-asyncio.set_event_loop(asyncio.new_event_loop())
+# Windows 沙箱可能禁止 asyncio 默认唤醒管道的回环连接。离线用例只有单线程任务和定时器。
+if sys.platform == "win32" and not {"--live", "--live-read"}.intersection(sys.argv):
+    import selectors
+
+    class OfflineSelector(selectors.SelectSelector):
+        def select(self, timeout=None):
+            if self.get_map() or timeout is None:
+                raise AssertionError("离线测试不应等待网络 I/O")
+            if timeout > 0:
+                time.sleep(timeout)
+            return []
+
+    class OfflineLoop(asyncio.SelectorEventLoop):
+        def _make_self_pipe(self):
+            pass
+
+        def _close_self_pipe(self):
+            pass
+
+        def _write_to_self(self):
+            pass
+
+    asyncio.set_event_loop(OfflineLoop(OfflineSelector()))
+else:
+    asyncio.set_event_loop(asyncio.new_event_loop())
 
 # ------------------------------------------------------------------ book：名字
 expect("clean 书名号", B.clean("《魔女之旅》"), "魔女之旅")
@@ -1214,6 +1239,279 @@ reqf = ProviderRequest(system_prompt="人设")
 run(pr.inject(AstrMessageEvent(sender=OTHER, text="今天好热", name="小雨"), reqf))
 expect("心情说法：聊天时带上", "更细的心情说法" in reqf.system_prompt, True)
 
+
+# 波次 1A：所有可写路径均指向测试临时目录。
+from copy import deepcopy
+from itertools import combinations
+from pathlib import Path
+from random import Random
+from unittest.mock import patch, AsyncMock
+
+Guard = importlib.import_module("kaju_core.learn.guard")
+History = importlib.import_module("kaju_core.learn.history")
+
+
+def fixture(*names, kind="角色"):
+    book = B.new_book()
+    cards = [B._new_card(book, name, kind, t0) for name in names]
+    return book, *cards
+
+
+def proposal(a, b):
+    return {"keep": a["id"], "drop": b["id"]}
+
+
+def decide(book, a, b, *, policy=None, now=t0, context=None):
+    return Guard.decide_merge(book, a["id"], b["id"], ids=set(book["cards"]),
+                              ctx=context or Guard.DigestContext(), policy=policy or Guard.LearnPolicy(), now=now)
+
+
+def rejected(fn, *args, error=ValueError):
+    try:
+        fn(*args)
+    except error:
+        return
+    raise AssertionError(f"{fn.__name__} 应拒绝操作")
+
+
+def check_names():
+    book, a, b = fixture("北风", "南风")
+    idx = B.build_name_index(book)
+    for alias in (None, 7, "", " ", "啊", "游戏", "佳树", "南风", "北风", "名" * 17):
+        assert not B.add_alias(a, alias, book=book, index=idx)
+    for i in range(8):
+        assert B.add_alias(a, f"别称{i}", book=book, index=idx)
+    assert not B.add_alias(a, "第九个", book=book) and a["aliases"][0] == "别称0"
+    assert not B.add_alias(b, "别称0", book=book, index=idx)
+    assert B.resolve_name(book, "别称0", index=idx) is a
+    b["aliases"] = ["北风", "别称0", "清风", "清风"]
+    assert len(B.audit_names(book)) == 2 and B.find(book, "北风") is None
+    plan = B.plan_name_repair(book)
+    assert B.apply_name_repair(book, plan) == 2 and b["aliases"] == ["清风"]
+    assert not B.audit_names(book) and B.find(book, "北风") is a
+    rejected(B.apply_name_repair, book, plan)
+    before = deepcopy(book)
+    B.apply_items(book, [{"name": "北风", "ref": b["id"], "facts": ["禁止串卡写入"]}], {}, t0, "d")
+    B.apply_items(book, [{"name": "北风", "ref": a["id"]}], {}, t0, "d", allowed_refs=set())
+    assert book == before
+    B.apply_items(book, [{"name": "东风", "aliases": ["北风", "西风"]}, {"name": "西风"}], {}, t0, "d")
+    assert len(B.live(book)) == 4 and not B.find(book, "东风")["aliases"]
+    B.apply_items(book, [{"name": "暖风", "aliases": ["南风"]}], {}, t0, "d",
+                  policy=Guard.LearnPolicy(alias_lookup_fallback=True))
+    assert B.find(book, "暖风") is b
+    st = B.apply_digest(book, {"update": [{"id": b["id"], "aliases": ["暖风", "北风"]}]}, t0, set(book["cards"]))
+    assert st["updated"] == 0
+    a.update(removed=True, merged_into=b["id"])
+    assert B.get(book, a["id"]) is b and B.get_live_exact(book, a["id"]) is None
+    before = deepcopy(book)
+    B.apply_items(book, [{"ref": a["id"], "name": "南风", "what": "不该写进来"}], {}, t0, "d")
+    assert book == before
+    b.update(removed=True, merged_into=a["id"])
+    assert B.get(book, a["id"]) is None
+
+
+def check_guard():
+    assert Guard.identity_key("  ＧＰＴ  ４.１ ") == "gpt 4.1"
+    groups = [("Opus 5.5", "FL-net", "Astra6.3", "Kimi"), ("Anthropic", "OpenAI"),
+              ("kiro", "中转站", "Fable"), ("Google Ultra", "ChatGPT"), ("GPT-4", "GPT-4o"),
+              ("Claude", "Claude Code"), ("C++", "C#"), ("GPT-4.1", "GPT-41"), ("Astra6.3", "Astra63")]
+    for group in groups:
+        for x, y in combinations(group, 2):
+            assert Guard.identity_key(x) != Guard.identity_key(y)
+            book, a, b = fixture(x, y, kind="其他")
+            before = deepcopy(book)
+            data = {"merge": [proposal(a, b)], "update": [
+                {"id": c["id"], "aliases": ["会污染"], "what": "不准改", "facts": ["禁止改写事实"]} for c in (a, b)]}
+            result = B.apply_digest(book, data, t0, set(book["cards"]))
+            assert result["pending"] == 1 and book == before, group
+    for graph in [[("a", "b"), ("b", "c")], [("a", "b"), ("c", "b")],
+                  [("a", "b"), ("b", "c"), ("c", "a")], [("a", "b"), ("b", "a")]]:
+        assert Guard.resolve_merge_graph(graph + [("d", "e")]) == {i for pair in graph for i in pair}
+    assert not Guard.resolve_merge_graph([("a", "b")] * 2)
+    book, a, b = fixture("陈千语", "千语")
+    ids = set(book["cards"])
+    assert decide(book, a, b) == "merge" and decide(book, b, a) == "pending"
+    for p in [dict(merge_mode="off"), dict(merge_mode="pending"), dict(max_merges=0),
+              dict(max_aliases=0), dict(allow_role_short_name=False)]:
+        assert decide(book, a, b, policy=Guard.LearnPolicy(**p)) == "pending"
+    a["last_merge_at"] = t0
+    assert decide(book, a, b, now=t0 + 7*86400 - 1) == "pending"
+    assert decide(book, a, b, now=t0 + 7*86400) == "merge"
+    del a["last_merge_at"]
+    a["days"] = ["a", "b", "c"]
+    assert decide(book, a, b) == "merge"
+    b["days"] = a["days"]
+    assert decide(book, a, b) == "pending"
+    b["days"] = []
+    a["what"], b["what"] = "小城里的角色", "大城里的角色"
+    assert decide(book, a, b) == "pending"
+    a["what"], b["what"] = "来自《小城》", "来自《大城》"
+    assert decide(book, a, b) == "pending"
+    b["what"] = ""
+    other = B._new_card(book, "林千语", "角色", t0)
+    assert decide(book, a, b) == "pending"
+    other.update(kind="作品", aliases=["千语"])
+    assert decide(book, a, b) == "pending"
+    other["aliases"] = []
+    b["facts"] = [{"x": "原本保留的事实"}]
+    b["aliases"] = ["青叶", "绿树", "白云"]
+    result = B.apply_digest(book, {"merge": [proposal(a, b)], "update": [
+        {"id": b["id"], "what": "墓碑写入"}, {"id": a["id"], "facts": ["替换原有的知识"], "aliases": ["山风", "海风"]}]},
+        t0, ids)
+    assert result["merged"] == 1 and a["aliases"] == ["千语", "青叶", "绿树", "山风"]
+    assert a["facts"][0]["x"] == "原本保留的事实" and a["what"] != "墓碑写入"
+    book, a, b = fixture("ＡＢＣ", "abc")
+    assert decide(book, a, b) == "merge"
+    b["kind"] = "作品"
+    assert decide(book, a, b) == "pending"
+    book, a, b = fixture("别名甲", "别名乙")
+    context = Guard.DigestContext(confirmed_pairs={(a["id"], b["id"])})
+    assert decide(book, a, b, context=context) == "merge"
+    b["name"] = "别名乙4"
+    assert decide(book, a, b, context=context) == "pending"
+    book, a, b = fixture("青树", "古木")
+    result = B.apply_digest(book, {"merge": [proposal(a, b)], "update": [{"id": a["id"], "facts": ["旧模式下的替换"]}]},
+                            t0, set(book["cards"]), policy=Guard.LearnPolicy(merge_mode="legacy"))
+    assert result["merged"] == 1 and a["facts"][0]["x"] == "旧模式下的替换"
+    book, *cards = fixture("陈千语", "千语", "林青叶", "青叶", "李白云", "白云")
+    result = B.apply_batches(book, [({"merge": [proposal(x, y)]}, {x["id"], y["id"]})
+                                    for x, y in zip(cards[::2], cards[1::2])], t0)
+    assert result["merged"] == 2 and result["pending"] == 1
+    # 同一个第三方同时指向两张被合并的卡，撤销第二笔后第一笔的后像应重新匹配。
+    book, a, b, c, d, e = fixture("陈千语", "千语", "林青叶", "青叶", "伙伴")
+    for target in (b, d):
+        B.link(e, target, "认识")
+    B.link(c, b, "认识")
+    B.link(a, d, "认识")
+    original = deepcopy(book)
+    context = Guard.DigestContext()
+    B.apply_digest(book, {"merge": [proposal(a, b), proposal(c, d)]}, t0, set(book["cards"]), ctx=context)
+    assert len(context.deltas) == 2
+    rejected(History.plan_undo_merge, book, context.deltas[0])
+    for delta in reversed(context.deltas):
+        History.apply_undo_merge(book, History.plan_undo_merge(book, delta))
+    assert book == original
+
+
+def check_roundtrips():
+    rnd = Random(137)
+    for _ in range(80):
+        book, a, b, *others = fixture("陈千语", "千语", *(f"伙伴{i}" for i in range(rnd.randrange(1, 10))))
+        for card in B.live(book):
+            for target in rnd.sample(B.live(book), rnd.randrange(len(others)+2)):
+                B.link(card, target, "相关")
+            for i in range(rnd.randrange(3)):
+                B.add_alias(card, card["name"] + str(i), book=book)
+        original = deepcopy(book)
+        plan = B.plan_merge(book, a["id"], b["id"], now=t0)
+        assert original == book
+        delta = B.apply_merge(book, plan)
+        assert not B.audit_names(book)
+        for card in B.live(book):
+            links = [ln["to"] for ln in card["links"]]
+            assert b["id"] not in links and card["id"] not in links and len(links) == len(set(links))
+        History.apply_undo_merge(book, History.plan_undo_merge(book, json.loads(json.dumps(delta))))
+        assert original == book
+    book, a, b, c = fixture("陈千语", "千语", "伙伴")
+    B.link(c, b, "认识")
+    delta = B.apply_merge(book, B.plan_merge(book, a["id"], b["id"], now=t0))
+    plan = History.plan_undo_merge(book, delta)
+    c["links"].clear()
+    rejected(History.apply_undo_merge, book, plan)
+    B.link(c, a, "认识")
+    a["view"] = "后来变化"
+    rejected(History.plan_undo_merge, book, delta)
+    a["view"] = ""
+    c["facts"].append({"x": "后来的知识"})
+    History.apply_undo_merge(book, plan)
+    assert c["links"][0]["to"] == b["id"] and c["facts"][0]["x"] == "后来的知识"
+
+def check_phrase_selection():
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, STUB_DATA=folder):
+        pl = lm.KajuLearn(Context(), {"enable": False, "phrases": {"per_day": 2}})
+        lines = ["是红豆还是绿豆", "是山路还是河岸", "窗台上有一盆花"]
+        rows, picks = [], []
+        for i, text in enumerate(lines):
+            rows.extend([{"c": "group", "u": "guest", "x": f"上句{i}"}, {"c": "group", "u": "self", "x": text}])
+            picks.append({"她说": f"L{2*i+2}", "接的": f"L{2*i+1}"})
+        pl._day_rows = lambda day: rows
+        pl.labels = lambda: {}
+        pl._ask = AsyncMock(return_value=json.dumps({"picks": picks}))
+        pl._embed = AsyncMock(return_value=[[1], [2]])
+        with patch.object(RP, "load_bank", return_value=[]), patch.object(RP, "example_query", side_effect=lambda x: x):
+            result = run(pl.learn_phrases(t0, force_day="day"))
+        assert result["new"] == 2
+        pl._embed.assert_awaited_once_with(["上句0", "上句2"])
+
+
+def check_commit():
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, STUB_DATA=folder):
+        pl = lm.KajuLearn(Context(), {"enable": False, "embed": {"enable": False}, "digest": {"batch": 1}})
+        root = Path(pl._dir) / "history"
+        assert Path(folder) in root.parents
+        book, a, b, c = fixture("陈千语", "千语", "伙伴")
+        B.link(a, b, "认识")
+        B.link(b, c, "认识")
+        B.link(c, b, "认识")
+        pl._state["book"] = book
+        pl._ask = AsyncMock(side_effect=[json.dumps(data) for data in [
+            {"merge": [proposal(a, b)], "update": [{"id": a["id"], "view": "错误更新"}]},
+            {"merge": [proposal(b, c)]}, {}]])
+        result = run(pl.digest(t0 + 1))
+        assert result["pending"] == 2 and not result["merged"] and pl.book["cards"] == book["cards"]
+        assert len((root / "pending/review.jsonl").read_text(encoding="utf8").splitlines()) == 2
+        assert len(list(root.glob("snapshots/*"))) == 1 and not list(root.glob("ledgers/*"))
+        pl._state["last_digest"] = 0
+        pl._state["queue"] = [{"key": "未保存的任务"}]
+        pl._ask = AsyncMock(return_value=json.dumps({"merge": [proposal(a, b)], "update": [{"id": a["id"], "view": "本轮更新"}]}))
+        pl._vec = {i: ["old", [1]] for i in book["cards"]}
+        pl._save_vec()
+        baseline = deepcopy(pl._state)
+        disk = Path(pl._path).read_bytes()
+        for target in ("write_snapshot", "write_records", "atomic_json"):
+            with patch.object(lm.H, target, side_effect=OSError("写失败")):
+                rejected(run, pl.digest(t0 + 2), error=OSError)
+            assert pl._state == baseline and Path(pl._path).read_bytes() == disk and len(pl._vec) == 3
+        assert run(pl.digest(t0 + 3))["merged"] == 1
+        assert not pl._vec and not json.loads(Path(pl._vec_path).read_bytes())
+        ledger, = root.glob("ledgers/*.json")
+        delta = json.loads(ledger.read_bytes())
+        snap = History.read_snapshot(root / "snapshots" / delta["snapshot"])
+        assert snap == baseline and delta["before"]["links"][c["id"]] == c["links"]
+        pl._vec = {a["id"]: ["old", [1]]}
+        pl.undo_merge(delta)
+        assert pl.book["cards"] == baseline["book"]["cards"] and not pl._vec
+        pl._state.update(log_pos={"x": 3}, queue=[{"key": "新任务"}])
+        pl.book["cards"][a["id"]]["what"] = "新说明"
+        pl._vec = {a["id"]: ["old", [1]]}
+        pl.restore_snapshot(snap)
+        assert pl._state["queue"][0]["key"] == "新任务" and pl._state["log_pos"] == {"x": 3} and not pl._vec
+        pl.restore_snapshot(snap, "full_state")
+        assert pl._state == snap and json.loads(Path(pl._path).read_bytes()) == snap
+        broken = b'{"book":'
+        Path(pl._path).write_bytes(broken)
+        pl._state = pl._load()
+        assert pl._corrupt
+        pl._save()
+        rejected(run, pl.digest(t0), error=RuntimeError)
+        assert Path(pl._path).read_bytes() == broken
+        for i in range(32):
+            History.write_snapshot(root, baseline, t0 + 100 + i)
+        folder = root / "snapshots"
+        History.prune_snapshots(folder, t0 + 132)
+        assert len(list(folder.glob("*.gz"))) == 30
+        History.prune_snapshots(folder, t0 + 132, budget=1)
+        assert len(list(folder.glob("*.gz"))) == 3
+        History.write_snapshot(root, baseline, t0 + 200)
+        History.prune_snapshots(folder, t0 + 20 * 86400)
+        assert len(list(folder.glob("*.gz"))) == 3
+
+
+check_names()
+check_guard()
+check_roundtrips()
+check_phrase_selection()
+check_commit()
 
 print("\nALL OK" if not failures else f"\n{len(failures)} FAILED: {failures}")
 sys.exit(1 if failures else 0)
