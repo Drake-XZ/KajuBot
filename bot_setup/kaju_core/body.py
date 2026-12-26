@@ -54,6 +54,11 @@ class Body:
         没指定就看 slot 那一格（kaju_data/accounts/model_slots.json）；格子空着就和 model_id 一样用主模型。"""
         return await self.model_id(model, who)
 
+    async def generate_slot(self, slot: str, prompt: str, system: str = "", timeout: float = 60.0,
+                            model: str = "", validate=None, want: str | None = None) -> str:
+        from kaju_core.slots import legacy_generate
+        return await legacy_generate(self, slot, prompt, system, timeout, model, validate)
+
     async def generate(self, model_id: str, prompt: str, system: str = "", timeout: float | None = None) -> str:
         raise NotImplementedError
 

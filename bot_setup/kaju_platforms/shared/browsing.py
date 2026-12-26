@@ -7,16 +7,11 @@ _heart()、_learner()、_tz()、_owner()、_owner_umo()、say_to_owner()、_http
 
 from __future__ import annotations
 
-from kaju_core.slots import slot_model  # noqa: E402  每项工作一格（11-18）
+from kaju_core.slots import generate_slot  # noqa: E402  每项工作一格（11-18）
 import asyncio
-import datetime as dt
-import json
-import os
-import random
-import re
 import time
 
-from kaju_platforms.bili import bili, bililogin
+from kaju_platforms.bili import bililogin
 from kaju_platforms.douyin import douyin
 
 from . import browse
@@ -252,13 +247,10 @@ class Browsing:
     async def _browse_pick(self, cands: list[dict], tastes: str, topic: str, umo: str, wonder: str = "",
                            site: str = "bili") -> list[dict]:
         n = max(1, self._bw("max_videos", 4))
-        pid = await slot_model(self.body, "utils", str(self._bw("provider_id", "")).strip(), who=umo)  # 每项工作一格（kaju_core/slots.py）
-        if not pid:
-            self.log.warning("kaju_basics: 刷B站：没有可用的模型来挑视频")
-            return []
+        model = str(self._bw("provider_id", "")).strip()
         try:
-            out = await self.body.generate(pid, browse.pick_prompt(cands, n, tastes, topic, wonder, site),
-                                           browse.pick_system(site), timeout=90)
+            out = await generate_slot(self.body, "utils", browse.pick_prompt(cands, n, tastes, topic, wonder, site),
+                                      browse.pick_system(site), timeout=90, model=model)
         except Exception as e:  # noqa: BLE001
             self.log.warning(f"kaju_basics: 刷B站：挑视频没成 {type(e).__name__}: {e}")
             return []

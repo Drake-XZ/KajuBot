@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 from httpx import URL
 
-sys.stdout.reconfigure(encoding="utf-8")
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE / "stubs"), str(HERE.parent / "plugins"), str(HERE.parent)]  # HERE.parent：源码里的 kaju_core
 os.environ["STUB_DATA"] = tempfile.mkdtemp(prefix="kaju-vision-tests-")

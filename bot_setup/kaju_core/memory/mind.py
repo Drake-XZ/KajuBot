@@ -68,7 +68,7 @@ from collections import defaultdict
 from pathlib import Path
 from kaju_core import parts, paths, people  # noqa: E402
 from kaju_core.memory import cue, fade, impress, loops, rater, shelf, weigh, working  # noqa: E402
-from kaju_core.slots import slot_model  # noqa: E402  每项工作一格（11-18）
+from kaju_core.slots import NoProvider, generate_slot  # noqa: E402  每项工作一格（11-18）
 
 PLUGIN_NAME = "astrbot_plugin_memory_weight"
 
@@ -266,7 +266,7 @@ class MemoryMind:
         return None
 
     async def _ask(self, system: str, prompt: str) -> str:
-        return await self.body.think(prompt, system, timeout=float(self._cfg("timeout_seconds", 120)))
+        return await generate_slot(self.body, "memory", prompt, system, timeout=float(self._cfg("timeout_seconds", 120)))
 
     # ------------------------------------------------------------ background
     async def _loop(self) -> None:
@@ -657,8 +657,7 @@ class MemoryMind:
                 items.append(f"【记录 {j}】{d['content'][:300]}\n当时的聊天：\n{ctx_text}\n当时的气氛：{self._mood_text(cid, d['start'], d['end'])}")
             try:
                 data = rater.parse_json(await self._slot_ask(  # 11-20：走“记忆”那一格
-                    rater.PARA_SYSTEM, rater.PARA_PROMPT.format(scale=rater.SCALE, items="\n\n".join(items)),
-                    "rate.provider_id"))
+                    rater.PARA_SYSTEM, rater.PARA_PROMPT.format(scale=rater.SCALE, items="\n\n".join(items))))
             except Exception as exc:  # noqa: BLE001
                 self.log.warning(f"memory_weight: 给记忆打分量失败: {exc}")
                 data = None
@@ -901,12 +900,13 @@ class MemoryMind:
     async def _loop_ask(self, system: str, prompt: str) -> str:
         return await self._slot_ask(system, prompt, "loops.provider_id")
 
-    async def _slot_ask(self, system: str, prompt: str, key: str) -> str:
-        """走“记忆”那一格（model_slots.json memory）；配置 key 里填了模型就用它；格子空着才用主模型（_ask）。"""
-        pid = await slot_model(self.body, "memory", str(self._cfg(key, "") or "").strip())
-        if not pid:
+    async def _slot_ask(self, system: str, prompt: str, key: str = "") -> str:
+        model = str(self._cfg(key, "") or "").strip() if key else ""
+        try:
+            return await generate_slot(self.body, "memory", prompt, system,
+                                       float(self._cfg("timeout_seconds", 120)), model=model)
+        except NoProvider:
             return await self._ask(system, prompt)
-        return await self.body.generate(pid, prompt, system, timeout=float(self._cfg("timeout_seconds", 120)))
 
     async def _loop_batch(self, chat: str, batch: list[dict], before: list[dict], now: float) -> int:
         """看一段聊天：有没有新的还没结果的事、记着的有没有下文。出错只记一行，不影响别的。返回调了几次模型。"""

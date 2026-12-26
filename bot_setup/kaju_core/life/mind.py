@@ -17,7 +17,6 @@ import threading
 import datetime as dt
 import os
 import re
-import sys
 import zoneinfo
 from kaju_core import parts, paths  # noqa: E402
 from kaju_core.life.daily import Daily, asks_about_her, render_note, told_in  # noqa: E402
@@ -136,7 +135,10 @@ class LifeMind:
         if not self._sec("self_facts").get("enable", True):
             return
         try:
-            note, picked, secs = await self.selffacts.note_for(event.message_str or "")
+            from kaju_core.infra.embed import turn_scope
+
+            with turn_scope(event):
+                note, picked, secs = await self.selffacts.note_for(event.message_str or "")
         except Exception as exc:  # noqa: BLE001
             self.log.info(f"kaju_life: 这轮没想起关于自己的事（{type(exc).__name__}: {exc}）")
             return

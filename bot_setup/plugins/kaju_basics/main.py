@@ -97,9 +97,9 @@ from kaju_astr import AstrBody, plugin_log  # noqa: E402
 
 from . import (burst, deadline, gemsig, gifpatch, history,  # noqa: E402
                linkfetch, ollama, poke, quote, router, stale, sttprov)
-from .describe import Describer, SkipVideo
-from .outgoing import drop_repeated, strip_meme_tags, units
-from .prefix import HEAD, TAIL, plan_move
+from .describe import Describer, SkipVideo  # noqa: E402
+from .outgoing import drop_repeated, strip_meme_tags, units  # noqa: E402
+from .prefix import HEAD, TAIL, plan_move  # noqa: E402
 
 PLUGIN_NAME = "astrbot_plugin_kaju_basics"
 NOTE_KEY = "_kb_browse_note"  # 这一轮附上的刷 B 站提示
@@ -451,8 +451,8 @@ class KajuBasics(Browsing, BiliAccount, DouyinAccount, Owner, Star):
         except Exception as e:  # noqa: BLE001
             logger.warning(f"kaju_basics: B站登录检查出错 {type(e).__name__}: {e}")
 
-    def task_model_order(self, ids: list[str], timeout: float) -> list[str]:
-        return self._router.order_task(ids, timeout)
+    def task_model_order(self, ids: list[str], timeout: float, want: str = "low") -> list[str]:
+        return self._router.order_task(ids, timeout, want=want)
 
     def note_task_result(self, pid: str, ok: bool, secs: float, why: str = "",
                          timeout_cancel: bool = False, big: bool = False) -> None:

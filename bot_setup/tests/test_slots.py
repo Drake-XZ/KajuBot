@@ -27,8 +27,6 @@ class Slots(unittest.TestCase):
             self.assertEqual(slots.providers("learner", p), ["a", "b"])
             self.assertEqual(slots.providers("memory", p), ["m"])
             self.assertEqual(slots.providers("emoji", p), [])
-            self.assertEqual(slots.slot_rest("a", p), ["b"])
-            self.assertEqual(slots.slot_rest("zzz", p), [])
 
 
 class AstrBodySlots(unittest.TestCase):
@@ -52,8 +50,10 @@ class AstrBodySlots(unittest.TestCase):
             slots.table = lambda path="": {"utils": ["gone", "a", "b"]}
             self.assertEqual(asyncio.run(body.slot_model("utils")), "a")  # 不在的跳过
             self.assertEqual(asyncio.run(body.slot_model("utils", "b")), "b")  # 插件自己填了就用它
-            self.assertEqual(body._fallbacks("a"), ["b", "main", "back"])  # 格子里后面的，再接主模型
-            self.assertEqual(body._fallbacks("b"), ["main", "back"])
+            self.assertEqual(slots.providers("diary"), ["gone", "a", "b"])
+            self.assertEqual(body._fallbacks("a"), [])
+            self.assertEqual(body._fallbacks("b"), [])
+            self.assertEqual(body._fallbacks("main"), ["back"])
             self.assertEqual(body._fallbacks("other"), [])
         finally:
             slots.table = real
@@ -73,7 +73,7 @@ class AstrBodySlots(unittest.TestCase):
         body = AstrBody(SimpleNamespace(llm_generate=generate))
         orders = []
 
-        def rank(ids, timeout):
+        def rank(ids, timeout, want):
             orders.append((ids, timeout))
             return list(reversed(ids))
 
@@ -100,7 +100,7 @@ class AstrBodySlots(unittest.TestCase):
 
         body = AstrBody(SimpleNamespace(llm_generate=generate))
         helper = SimpleNamespace(
-            task_model_order=lambda ids, timeout: list(ids),
+            task_model_order=lambda ids, timeout, want: list(ids),
             note_task_result=lambda pid, ok, secs, why="", timeout_cancel=False, big=False: noted.append(
                 (pid, ok, why, timeout_cancel)
             ),
@@ -111,7 +111,7 @@ class AstrBodySlots(unittest.TestCase):
                 body.generate_slot("guard", "test", "", 0.4, validate=lambda s: s.startswith("{"))
             )
         self.assertEqual(out, '{"bad": false}')
-        self.assertEqual([(p, ok, tc) for p, ok, _, tc in noted], [("slow", False, True), ("prose", False, False)])
+        self.assertEqual([(p, ok, tc) for p, ok, _, tc in noted], [("slow", False, True), ("prose", False, False), ("good", True, False)])
 
 
 if __name__ == "__main__":

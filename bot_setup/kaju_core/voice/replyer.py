@@ -377,14 +377,10 @@ def pick(bank: list[dict], vec: list[float], k: int = 5, max_novel: int = 2, flo
 
 
 async def embed(text: str, url: str, timeout: float = 1.5) -> list[float] | None:
-    import aiohttp
+    from kaju_core.infra import embed as embeddings
+
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as s:
-            async with s.post(url.rstrip("/") + "/api/embed", json={"model": "bge-m3", "input": [text]}) as r:
-                if r.status != 200:
-                    return None
-                d = await r.json()
-                return (d.get("embeddings") or [None])[0]
+        return await embeddings.embed_one(text, url=url, timeout=timeout)
     except Exception:  # noqa: BLE001
         return None
 

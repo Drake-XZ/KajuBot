@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from weakref import WeakKeyDictionary
 
-from kaju_core import parts
+from kaju_core import parts, slots
 from kaju_core.body import Body
+from kaju_core.senses.health import classify_error
 
 
 def plugin_log(logger):
@@ -22,12 +24,15 @@ def plugin_log(logger):
     return SimpleNamespace(info=logger.info, warning=logger.warning, debug=logger.debug, error=logger.error)
 
 
-def _in_any_slot(pid: str) -> bool:
-    try:
-        from kaju_core import slots
-        return any(pid in ids for ids in slots.table().values())
-    except Exception:  # noqa: BLE001
-        return False
+_bg_gates: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+def _background_gate(loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+    gate = _bg_gates.get(loop)
+    if gate is None:
+        gate = asyncio.Semaphore(3)
+        _bg_gates[loop] = gate
+    return gate
 
 
 class AstrBody(Body):
@@ -52,9 +57,7 @@ class AstrBody(Body):
         return await self.generate(pid, prompt, system, timeout)
 
     def _fallbacks(self, pid: str) -> list[str]:
-        """pid 是主模型时，接上 AstrBot 配置里主模型的后备（agent_runner.config.model.fallback_provider_ids）。
-        2026-11-13 主模型换成 Gemini 中转后：中转常 502/503/卡住，心情、记忆、核对这些单独调模型的也要能换后备。
-        2026-11-18 每项工作一格（kaju_core/slots.py）：pid 是某一格里的，先接那一格里排在它后面的，最后再接主模型和它的后备。"""
+        """只有主模型使用 AstrBot 的后备链。"""
         try:
             m = self.context.get_config()["agent_runner"]["config"]["model"]
             main = m.get("provider_id")
@@ -63,18 +66,7 @@ class AstrBody(Body):
             main, main_chain = "", []
         if pid and pid == main:
             return [x for x in main_chain if x != pid]
-        try:
-            from kaju_core import slots
-            rest = slots.slot_rest(pid)
-        except Exception:  # noqa: BLE001
-            rest = []
-        if not rest and not (pid and _in_any_slot(pid)):
-            return []
-        out = []
-        for x in rest + main_chain:
-            if x and x != pid and x not in out and self.context.get_provider_by_id(x) is not None:
-                out.append(x)
-        return out
+        return []
 
     async def slot_model(self, slot: str, model: str = "", who: str = "") -> str:
         if not model:
@@ -101,28 +93,54 @@ class AstrBody(Body):
         """调一个模型；它是主模型就按后备一个个试（第一个只给一部分时间，留给后备）。"""
         return await self._generate_chain([model_id, *self._fallbacks(model_id)], prompt, system, timeout)
 
-    async def generate_slot(self, slot: str, prompt: str, system: str, timeout: float,
-                            validate=None) -> str:
-        from kaju_core import slots
+    async def generate_slot(self, slot: str, prompt: str, system: str = "", timeout: float = 60.0,
+                            model: str = "", validate=None, want: str | None = None) -> str:
+        loop = asyncio.get_running_loop()
+        end = loop.time() + float(timeout)
+        gate = _background_gate(loop) if slot in slots.BACKGROUND_SLOTS else None
+        if gate:
+            await asyncio.wait_for(gate.acquire(), timeout)
+        try:
+            ids = slots.providers(slot)
+            if model:
+                ids = list(dict.fromkeys([model, *ids]))
+            if not ids:
+                pid = await self.slot_model(slot)
+                if not pid:
+                    raise slots.NoProvider(slot)
+                left = end - loop.time()
+                if left <= 0:
+                    raise asyncio.TimeoutError()
+                result = await asyncio.wait_for(self.generate(pid, prompt, system, timeout=left), left)
+                if validate is not None and not validate(result):
+                    raise RuntimeError("模型输出不合格式")
+                return result
+            router = self.find("task_model_order")
+            if router is not None:
+                ordered = router.task_model_order(ids, timeout, want=want or slots.slot_want(slot))
+                chain = list(dict.fromkeys(pid for pid in ordered if pid in ids))
+            else:
+                chain = [pid for pid in ids if self.context.get_provider_by_id(pid) is not None]
+            if model in chain:
+                chain.remove(model)
+                chain.insert(0, model)
+            if not chain:
+                raise RuntimeError(f"{slot} 槽没有可用的模型")
+            left = end - loop.time()
+            if left <= 0:
+                raise asyncio.TimeoutError()
+            return await self._generate_chain(chain, prompt, system, left, tight=True, validate=validate)
+        finally:
+            if gate:
+                gate.release()
 
-        ids = slots.providers(slot)
-        router = self.find("task_model_order")
-        if ids and router is not None:
-            chain = router.task_model_order(ids, timeout)
-        else:
-            chain = [pid for pid in ids if self.context.get_provider_by_id(pid) is not None]
-        if not chain:
-            pid = await self.model_id()
-            chain = [pid, *self._fallbacks(pid)] if pid else []
-        return await self._generate_chain(chain, prompt, system, timeout, tight=True, validate=validate)
-
-    def _note_task_fail(self, pid: str, secs: float, why: str, timeout_cancel: bool = False) -> None:
+    def _note_result(self, pid, ok, secs, why="", timeout_cancel=False):
         try:
             note = self.find("note_task_result")
             if note is not None:
-                note.note_task_result(pid, False, secs, why, timeout_cancel=timeout_cancel)
+                note.note_task_result(pid, ok, secs, why, timeout_cancel=timeout_cancel)
         except Exception:  # noqa: BLE001
-            pass
+            self.log.warning(f"kaju: {pid} 健康记录失败")
 
     async def _generate_chain(self, chain: list[str], prompt: str, system: str,
                               timeout: float | None, tight: bool = False, validate=None) -> str:
@@ -147,6 +165,7 @@ class AstrBody(Body):
                 else:
                     share = min(left, max(8.0, left * 0.4))
             t0 = loop.time()
+            token = slots.task_provider.set(pid) if tight else None
             try:
                 call = self.context.llm_generate(chat_provider_id=pid, prompt=prompt, system_prompt=system)
                 resp = await asyncio.wait_for(call, timeout=share) if share else await call
@@ -154,21 +173,25 @@ class AstrBody(Body):
                     raise RuntimeError(getattr(resp, "completion_text", "") or "模型报错")
                 result = getattr(resp, "completion_text", "") or ""
                 if tight and not result.strip():
-                    self._note_task_fail(pid, loop.time() - t0, "模型回复为空")
                     raise RuntimeError("模型回复为空")
                 if validate is not None and not validate(result):
-                    self._note_task_fail(pid, loop.time() - t0, "模型输出不合格式")
                     raise RuntimeError("模型输出不合格式")
+                if tight:
+                    self._note_result(pid, True, loop.time() - t0)
                 if i:
                     self.log.info(f"kaju: {chain[0]} 没答上来，换后备 {pid} 答了")
                 return result
             except Exception as e:  # noqa: BLE001
-                if tight and isinstance(e, (asyncio.TimeoutError, TimeoutError)):
-                    elapsed = loop.time() - t0
-                    self._note_task_fail(pid, elapsed, f"任务超时 {elapsed:.1f}s", timeout_cancel=True)
+                if tight:
+                    timed_out = isinstance(e, asyncio.TimeoutError)
+                    self._note_result(pid, False, loop.time() - t0, classify_error(str(e)), timed_out)
+                    e = asyncio.TimeoutError() if timed_out else RuntimeError(f"{pid} 模型调用失败")
                 last = e
                 if i + 1 < len(chain):
                     self.log.warning(f"kaju: 模型 {pid} 没答上来，换下一个 {type(e).__name__}: {str(e)[:80]}")
+            finally:
+                if token is not None:
+                    slots.task_provider.reset(token)
         raise last or asyncio.TimeoutError()
 
     async def chat(self, messages: list[dict], temperature: float | None = None, extra_body: dict | None = None,
@@ -229,7 +252,7 @@ class AstrBody(Body):
         own = parts.find(attr)
         if own is not None:
             return own
-        for meta in self.context.get_all_stars() or []:
+        for meta in getattr(self.context, "get_all_stars", list)() or []:
             star = getattr(meta, "star_cls", None)
             if star is not None and hasattr(star, attr):
                 return star

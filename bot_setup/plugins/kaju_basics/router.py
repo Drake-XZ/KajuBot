@@ -3,7 +3,7 @@
 原来主模型和后备是配置里写死的顺序：aigocode 一挂，每条消息都先在它那儿等五十秒、再在 hardysapi 那儿白等 15 秒。现在：
 
 1. 记成绩：AstrBot 每次调模型（text_chat）都记下成没成、几秒（kaju_core/senses/health.py，和看图共用一份）。
-   连着失败 2 次的账号冷却 10 分钟，排到最后；每 probe_minutes 分钟用“回一个字”探一下冷却中的 / 好久没用的，好了就放回来。
+   临时失败逐轮退避。认证或模型故障隔离期间跳过定时探测。
 2. 每条消息现排：候选 = 配置里的主模型 + 后备 + model_router.json 里登记的（比如同一个模型的不同思考档）。
    这条想要哪档（场合）：私聊、问句、长消息 → high（预算 budget_high 秒），群里闲聊 → low（budget_low 秒）。
    最近中位耗时在预算内的里，挑 质量 - 价格×price_weight（档位对上再加 think_bonus）最高的打头；
@@ -19,12 +19,12 @@ import asyncio
 import contextvars
 import functools
 import json
-import math
 import os
 import re
 import time
 
 from kaju_core.senses import health
+from kaju_core import slots
 
 ORIG = "_kaju_router_orig"
 BIG_CHARS = 12_000
@@ -301,19 +301,23 @@ class Router:
                         "think": row.get("think", ""), "secs": row.get("secs")})
         return out
 
-    def order_task(self, ids: list[str], timeout: float) -> list[str]:
-        candidates = self.candidates(ids=ids)
+    def _available(self, text_ok=True, ids=None):
+        return [c for c in self.candidates(text_ok, ids=ids)
+                if not health.is_disabled(c["account"]) and not health.slot_disabled(c["slot"])]
+
+    def order_task(self, ids: list[str], timeout: float, want: str = "low") -> list[str]:
+        candidates = self._available(ids=ids)
         if not self.on():
             return [c["pid"] for c in candidates]
-        cfg = {**self.get_cfg(), "budget_low": max(5.0, timeout * 0.45), "share_tiers": True}
-        health.configure(cfg.get("fail_streak"), cfg.get("cool_minutes"))
+        cfg = {**self.get_cfg(), f"budget_{want}": max(5.0, timeout * 0.45), "share_tiers": True}
+        health.configure(cfg.get("fail_streak", 1), 2)
         rows = [{**c, "big": False} for c in candidates]
-        return [c["pid"] for c in rank(rows, "low", cfg)]
+        return [c["pid"] for c in rank(rows, want, cfg)]
 
     def note_task(self, pid: str, ok: bool, secs: float, why: str = "",
                   timeout_cancel: bool = False, big: bool = False) -> None:
         """辅助任务短超时 / 输出不合格式时补记一次失败，避免 wait_for < CANCEL_COUNTS 导致路由永远不降权。"""
-        if timeout_cancel and secs >= CANCEL_COUNTS:
+        if timeout_cancel and secs >= CANCEL_COUNTS and slots.task_provider.get() != pid:
             return
         prov = self._prov(pid)
         if prov is None:
@@ -322,14 +326,13 @@ class Router:
 
     def order(self, want: str, text_ok: bool = True) -> list[dict]:
         cfg = dict(self.get_cfg())
-        health.configure(cfg.get("fail_streak"), cfg.get("cool_minutes"))
-        # 2026-11-15：大请求没答上来的账号 12 小时（720 分钟，12-09 兄长定）内每一档都靠后（探测成功不算）；没成绩的档借同模型别的档
-        cfg.setdefault("big_bad_minutes", 720)
+        health.configure(cfg.get("fail_streak", 1), 2)
+        cfg.setdefault("big_bad_minutes", 30)
         cfg.setdefault("share_tiers", True)
-        ranked = rank(self.candidates(text_ok), want, cfg)
+        ranked = rank(self._available(text_ok), want, cfg)
         # 只认文字的不打头时也行；但后备里总要有能看图的：万一图没被先看成文字、原样留给了主模型
         if ranked and all(load_table().get(x["pid"], {}).get("text_only") for x in ranked):
-            return ranked + rank(self.candidates(False), want, cfg)
+            return ranked + rank(self._available(False), want, cfg)
         return ranked
 
     def _say(self, want: str, ranked: list[dict]) -> None:
@@ -517,6 +520,8 @@ class Router:
 
             @functools.wraps(orig)
             async def text_chat(self_, *args, _orig_fn=orig, **kw):
+                if slots.task_provider.get() and slots.task_provider.get() == _pid(self_):
+                    return await _orig_fn(self_, *args, **kw)
                 big, _ = _size(kw)
                 t0 = time.monotonic()
                 try:
@@ -528,11 +533,11 @@ class Router:
                         router.note(self_, False, waited, big, f"等了 {waited:.0f}s 被取消")
                     raise
                 except Exception as e:  # noqa: BLE001
-                    router.note(self_, False, time.monotonic() - t0, big, f"{type(e).__name__}: {str(e)[:60]}")
+                    router.note(self_, False, time.monotonic() - t0, big, health.classify_error(str(e)))
                     raise
                 bad = getattr(resp, "role", "") == "err"
                 router.note(self_, not bad, time.monotonic() - t0, big,
-                            str(getattr(resp, "completion_text", "") or "")[:60] if bad else "")
+                            health.classify_error(getattr(resp, "completion_text", "")) if bad else "")
                 return resp
 
             cls.text_chat = text_chat
@@ -553,8 +558,10 @@ class Router:
         try:
             acc = account_of(prov)
             if health.record(acc, slot_of(prov), ok, secs, big, why):
-                self.log(f"kaju_basics: {_pid(prov)}（{acc.split('#')[0]}）连着没答上来，先冷却 "
-                         f"{health.COOL_MINUTES:.0f} 分钟，挑模型时排到最后（{why}）")
+                reason = {"auth_disabled": "密钥失效，隔离账号 24 小时",
+                          "quota_or_missing": "模型不可用，隔离该槽 6 小时",
+                          "transient": f"暂时失败，先冷却 {health.cooled(acc)/60:.0f} 分钟"}
+                self.log(f"kaju_basics: {_pid(prov)} {reason[health.classify_error(why)]}")
         except Exception:  # noqa: BLE001
             pass
 
@@ -577,6 +584,8 @@ class Router:
         idle = max(1.0, float(self.get_cfg().get("probe_minutes", 10) or 10)) * 3 * 60
         picked, seen = [], set()
         for c in self.candidates():
+            if health.is_disabled(c["account"], now) or health.slot_disabled(c["slot"], now):
+                continue
             if c["account"] in seen:
                 continue
             seen.add(c["account"])

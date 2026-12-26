@@ -17,9 +17,9 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
 import kaju_core
-kaju_core.fresh("life")  # 热重载这个插件时，重新部署过的 kaju_core.life 也跟着换新
+kaju_core.fresh("infra", "life")  # 热重载这个插件时，重新部署过的 kaju_core.life 也跟着换新
 from kaju_core.life.mind import *  # noqa: E402,F401,F403 — 老名字（常量、函数）：测试和别处还从这里拿
-from kaju_core.life.mind import LifeMind  # noqa: E402
+from kaju_core.life.mind import PLUGIN_NAME, LifeMind  # noqa: E402
 from kaju_astr import AstrBody, plugin_log  # noqa: E402
 
 
@@ -33,6 +33,9 @@ class KajuLife(LifeMind, Star):
         # AstrBot 只认这个类自己写的 terminate（继承来的不调）：不写的话热重载时旧实例的后台循环停不下来
         # （2026-11-15 kaju_learn 重载后新旧两个读书循环各读一遍同一段）
         await LifeMind.terminate(self)
+        from kaju_core.infra import default_service
+
+        await default_service().close()
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=sys.maxsize - 5)
     async def log_incoming(self, event: AstrMessageEvent):

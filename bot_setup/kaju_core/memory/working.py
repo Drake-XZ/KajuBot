@@ -17,6 +17,7 @@
 """
 
 import asyncio
+from kaju_core.slots import generate_slot
 from dataclasses import dataclass
 from .review import CORRECTION
 import datetime as dt
@@ -314,16 +315,13 @@ class WorkingMemo:
     async def _update(self, umo, cid, turn_id, epoch, transcript):
         if await self.body.conversation_id(umo) != cid or epoch != self.epoch(umo):
             return
-        pid = await self.body.model_id(who=umo)
-        if not pid:
-            return
         old = await self.fresh_note(umo) or "（无）"
         max_chars = self._c("max_chars", 400)
         prompt = (f"【现在】{self._now_hhmm()}\n\n【旧备忘】\n{old}\n\n"
                   f"【最近对话】（从旧到新，最后一条是佳树刚说的）\n{transcript}\n\n请输出新的备忘：")
         t0 = time.time()
         try:
-            note = await self.body.generate(pid, prompt, NOTE_SYSTEM.format(max_chars=max_chars),
+            note = await generate_slot(self.body, "fast", prompt, NOTE_SYSTEM.format(max_chars=max_chars),
                                             timeout=self._c("timeout_seconds", 60.0))
         except Exception as e:  # noqa: BLE001
             self.log.warning(f"memory_weight: 整理工作记忆备忘失败 {e}")

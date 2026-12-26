@@ -46,7 +46,7 @@ import re
 import time
 import zoneinfo
 from typing import Any
-from kaju_core.slots import slot_model  # noqa: E402  每项工作一格（11-18）
+from kaju_core.slots import generate_slot  # noqa: E402  每项工作一格（11-18）
 from kaju_core import parts, paths, people  # noqa: E402
 from kaju_core.life.diary import read_captions  # noqa: E402
 from kaju_core.learn import book as B  # noqa: E402
@@ -263,28 +263,20 @@ class LearnMind:
         self.log.info(f"kaju_learn: {text}")
 
     async def _ask(self, system: str, prompt: str) -> str:
-        pid = str(self._cfg("provider_id", "") or "")
-        if not pid:
-            pid = await slot_model(self.body, "learner")  # 每项工作一格（kaju_core/slots.py）
-            if not pid:
-                raise RuntimeError("没有可用的模型")
-        return await self.body.generate(pid, prompt, system, timeout=float(self._cfg("timeout_seconds", 120)))
+        return await generate_slot(self.body, "learner", prompt, system, float(self._cfg("timeout_seconds", 120)),
+                                   model=str(self._cfg("provider_id", "") or "").strip())
 
     # ------------------------------------------------------------ 向量（本地 bge-m3，可选）
     async def _embed(self, texts: list[str]) -> list[list[float]] | None:
         if not texts or not self._cfg("embed.enable", True):
             return None
-        import aiohttp
+        from kaju_core.infra.embed import embed_many
 
-        url = str(self._cfg("embed.url", "http://127.0.0.1:11435")).rstrip("/") + "/api/embed"
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=float(self._cfg("embed.timeout", 4)))) as s:
-                async with s.post(url, json={"model": str(self._cfg("embed.model", "bge-m3")), "input": texts}) as r:
-                    data = await r.json(content_type=None)
-            vecs = data.get("embeddings") or []
-            if len(vecs) != len(texts) or any(not v or any(x != x for x in v[:4]) for v in vecs):
-                return None
-            return vecs
+            return await embed_many(
+                texts, str(self._cfg("embed.url", "http://127.0.0.1:11435")),
+                str(self._cfg("embed.model", "bge-m3")), float(self._cfg("embed.timeout", 4)),
+            )
         except Exception:  # noqa: BLE001
             return None
 
@@ -1190,10 +1182,10 @@ class LearnMind:
                 d = B.parse_json(out) or {}
             except Exception:  # noqa: BLE001
                 continue
-            s, l = " ".join(str(d.get("场合") or "").split())[:40], " ".join(str(d.get("教训") or "").split())[:60]
-            if s and l and not LS.OFF_TOPIC.search(s + l):
-                self.log.info(f"kaju_learn: 教训 #{x['id']} 看过还犯，改写：{LS.lesson_text(x)} -> {s}：{l}")
-                x["situation"], x["lesson"] = s, l
+            s, lesson = " ".join(str(d.get("场合") or "").split())[:40], " ".join(str(d.get("教训") or "").split())[:60]
+            if s and lesson and not LS.OFF_TOPIC.search(s + lesson):
+                self.log.info(f"kaju_learn: 教训 #{x['id']} 看过还犯，改写：{LS.lesson_text(x)} -> {s}：{lesson}")
+                x["situation"], x["lesson"] = s, lesson
             x["revise"] = False
 
     async def _lesson_lines(self, text: str, kind: str, now: float) -> list[dict]:
@@ -1279,6 +1271,8 @@ class LearnMind:
         return out[: int(self._cfg("use.max_cards", 4))]
 
     async def inject(self, event: Turn, req: Request):
+        from kaju_core.infra.embed import turn_scope
+
         if not self._cfg("enable", True):
             return
         if event.get_platform_name() in (self._cfg("ignore_platforms", ["webchat"]) or []):
@@ -1307,7 +1301,8 @@ class LearnMind:
                 self.log.info("kaju_learn: 告诉她这个群的叫法：" + "、".join(f"{e['term']}={e['meaning'][:12]}" for e in hits))
         if self._cfg("lessons.enable", True) and self._cfg("lessons.inject", True):  # 以前的教训（11-19）
             kind = "群聊" if event.get_group_id() else "私聊"
-            picked = await self._lesson_lines(text, kind, time.time())
+            with turn_scope(event):
+                picked = await self._lesson_lines(text, kind, time.time())
             if picked:
                 req.system_prompt = (req.system_prompt or "") + "\n\n" + LS.note(picked)
                 self.log.info("kaju_learn: 给她看了以前的教训：" + "；".join(f"#{x['id']} {x['lesson'][:20]}" for x in picked))
@@ -1316,7 +1311,8 @@ class LearnMind:
         docs = [d for d in (event.get_extra("kaju_docs_read") or []) if isinstance(d, dict)]
         docs_text = " ".join(f"{d.get('name', '')} {str(d.get('content', ''))[:1500]}" for d in docs)
         now = time.time()
-        hits = await self._hits(text[:400], docs_text, now)
+        with turn_scope(event):
+            hits = await self._hits(text[:400], docs_text, now)
         if not hits and ASK_LEARNED.search(text):  # "最近学到啥新东西了"：说不出名字，给她看最近学到的几样
             recent = sorted((c for c in B.live(self.book) if B.visible(c, now, self._half()) and c.get("what")),
                             key=lambda c: -float(c["t0"]))[:5]
@@ -1398,8 +1394,9 @@ class LearnMind:
         prompt = self.reader.check_prompt(jobs, now, who=self._who(str(event.get_sender_id() or ""), event.get_sender_name() or ""),
                                           said=said, draft=draft, paced=paced)
         try:
-            pid = str(self._cfg("reading.check_provider_id", "") or self._cfg("provider_id", "") or "") or await slot_model(self.body, "fast")
-            out = await self.body.generate(pid, prompt, R_CHECK_SYSTEM, timeout=float(self._cfg("reading.check_timeout", 30)))
+            pid = str(self._cfg("reading.check_provider_id", "") or self._cfg("provider_id", "") or "")
+            out = await generate_slot(self.body, "fast", prompt, R_CHECK_SYSTEM,
+                                      float(self._cfg("reading.check_timeout", 30)), model=pid)
             res = parse_check(out, draft)
         except Exception as exc:  # noqa: BLE001
             self.log.warning(f"kaju_learn: 读书情况没核对成（照原样） {type(exc).__name__}: {exc}")
@@ -1449,8 +1446,9 @@ class LearnMind:
                                           said=said, draft=reply, paced=[])
         t0 = time.time()
         try:
-            pid = str(self._cfg("reading.check_provider_id", "") or self._cfg("provider_id", "") or "") or await slot_model(self.body, "fast")
-            out = await self.body.generate(pid, prompt, R_CHECK_SYSTEM, timeout=float(self._cfg("reading.check_timeout", 30)))
+            pid = str(self._cfg("reading.check_provider_id", "") or self._cfg("provider_id", "") or "")
+            out = await generate_slot(self.body, "fast", prompt, R_CHECK_SYSTEM,
+                                      float(self._cfg("reading.check_timeout", 30)), model=pid)
             res = parse_check(out, reply)
         except Exception as exc:  # noqa: BLE001
             self.log.warning(f"kaju_learn: 她答应的读书安排没核对成 {type(exc).__name__}: {exc}")

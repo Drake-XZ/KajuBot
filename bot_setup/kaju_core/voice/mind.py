@@ -33,7 +33,7 @@ import contextvars
 from copy import deepcopy
 import zoneinfo
 from collections import defaultdict, deque
-from kaju_core.slots import generate_slot, slot_model  # noqa: E402
+from kaju_core.slots import generate_slot  # noqa: E402
 from kaju_core import parts, paths  # noqa: E402
 from kaju_core.voice import asks, brain, concrete, emoji, longctx, replyer, rewrite, routine  # noqa: E402
 from kaju_core.voice.respond import build_note as respond_note  # noqa: E402
@@ -371,10 +371,8 @@ class StyleMind:
 
     async def _judge(self, prompt: str) -> str:
         cfg = self._sec("asks")
-        pid = await slot_model(self.body, "fast", str(cfg.get("provider_id", "") or "").strip())  # 每项工作一格（slots.py）
-        if not pid:
-            return ""
-        return await self.body.generate(pid, prompt, asks.SYSTEM, timeout=float(cfg.get("timeout", 6)))
+        return await generate_slot(self.body, "fast", prompt, asks.SYSTEM, timeout=float(cfg.get("timeout", 6)),
+                                   model=str(cfg.get("provider_id", "") or "").strip())
 
     async def asks_check(self, event: Turn, resp: Answer):
         """回复里认真问了对方刚说过答案的事：发之前删掉那一行（出错、超时就照原样发）。"""
@@ -1263,7 +1261,10 @@ class StyleMind:
             recent_ids=tuple(i for batch in self._example_ids[umo] for i in batch))
         token = replyer.SELECTION.set(state)
         try:
-            await self._rewrite_with_selection(event, resp, state, recent, window)
+            from kaju_core.infra.embed import turn_scope
+
+            with turn_scope(event):
+                await self._rewrite_with_selection(event, resp, state, recent, window)
         finally:
             replyer.SELECTION.reset(token)
 

@@ -15,7 +15,6 @@ import os
 import re
 import time
 
-import aiohttp
 
 SEED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "self_facts_seed.json")
 # 从经历里学到的“关于自己”（11-19，kaju_learn 每晚复盘时抽的：能做 / 做不到 / 做过 / 有的）：单独一个文件，
@@ -133,13 +132,12 @@ class SelfFacts:
         self._mtime = m
 
     async def _embed(self, texts: list[str]) -> list[list[float]]:
-        url = self._c("ollama_url", "http://127.0.0.1:11435").rstrip("/") + "/api/embed"
-        body = {"model": self._c("model", "bge-m3"), "input": texts}
-        timeout = aiohttp.ClientTimeout(total=self._c("timeout_seconds", 4.0))
-        async with aiohttp.ClientSession(timeout=timeout) as s:
-            async with s.post(url, json=body) as r:
-                r.raise_for_status()
-                return (await r.json())["embeddings"]
+        from kaju_core.infra.embed import embed_many
+
+        return await embed_many(
+            texts, self._c("ollama_url", "http://127.0.0.1:11435"), self._c("model", "bge-m3"),
+            self._c("timeout_seconds", 4.0),
+        )
 
     async def _ensure_vectors(self) -> None:
         missing = [f for f in self.facts if _key(f) not in self.vecs]
@@ -151,10 +149,9 @@ class SelfFacts:
                 self.vecs[_key(f)] = v
         keep = {_key(f) for f in self.facts}
         self.vecs = {k: v for k, v in self.vecs.items() if k in keep}
-        tmp = self.vec_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.vecs, f)
-        os.replace(tmp, self.vec_path)
+        from kaju_core.infra.store import write_json_async
+
+        await write_json_async(self.vec_path, dict(self.vecs))
 
     async def note_for(self, query: str) -> tuple[str, list[str], float]:
         """(要加进系统提示的那段, 想起的几条, 用时秒)。不放时返回 ("", [], 用时)。"""
@@ -166,6 +163,9 @@ class SelfFacts:
         if not self.facts:
             return "", [], 0.0
         await self._ensure_vectors()
-        q = (await self._embed([query[-300:]]))[0]
+        vectors = await self._embed([query[-300:]])
+        if not vectors or not vectors[0] or not all(map(math.isfinite, vectors[0])):
+            return "", [], time.time() - t0
+        q = vectors[0]
         picked = top_k(q, self.facts, self.vecs, self._c("top_k", 5))
         return render(picked), picked, time.time() - t0

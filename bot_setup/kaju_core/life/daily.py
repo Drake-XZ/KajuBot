@@ -10,6 +10,7 @@
 """
 
 import asyncio
+from kaju_core.slots import generate_slot
 import datetime as dt
 import json
 import os
@@ -221,7 +222,7 @@ class Daily:
             day_note="今天周末不上学，可以有补习、做饭、出门买东西、在家复习之类。" if weekend
             else "今天上学，白天大多在学校（上课、课间、午饭、放学后学生会），晚上在家。",
         )
-        text = await self.body.think(prompt, GEN_SYSTEM, who=umo, timeout=float(self.cfg().get("timeout_seconds", 90)))
+        text = await generate_slot(self.body, "diary", prompt, GEN_SYSTEM, timeout=float(self.cfg().get("timeout_seconds", 90)))
         plan = parse_plan(text)
         if plan:
             self.days[key] = plan

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kajubot"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["aiohttp>=3.9", "Pillow>=10", "tzdata; sys_platform == 'win32'"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6", "av>=12", "numpy>=1.24", "httpx>=0.25"]
+
+[tool.setuptools.packages.find]
+where = ["bot_setup"]
+include = ["kaju_core*", "kaju_astr*", "kaju_platforms*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["**/soundcheck/analyze.py", "bot_setup/tests/stubs"]
+
+[tool.ruff.lint.per-file-ignores]
+# Standalone -I tests set up their import paths before importing project modules.
+"bot_setup/tests/test_*.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["bot_setup/tests"]
+pythonpath = ["bot_setup", "bot_setup/tools"]
+asyncio_mode = "auto"

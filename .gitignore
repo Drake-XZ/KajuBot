@@ -3,6 +3,7 @@
 /*
 !/.gitignore
 !/README.md
+!/pyproject.toml
 # AGENT.md 是内部交接记录（含真实聊天），只留本机
 
 # 她的代码

@@ -5,7 +5,7 @@
 
 - 账号（account）：中转主机 + key 的指纹。同一个账号挂了，它下面的模型 / 思考档全都一起冷却。
 - 槽（slot）：账号 + 模型 + 哪一档，记最近的耗时；大请求（主模型那种带工具、几万字的）和小请求（看图、探测）分开记。
-- 连着失败 fail_streak 次 → 冷却 cool_minutes 分钟，这段时间排到最后；冷却中只要成功一次（真实请求或探测）就解除。
+- 认证失效隔离账号 24 小时，模型缺失或额度不足隔离单槽 6 小时，临时故障逐轮退避。
 - 大请求失败另记（2026-11-15）：bb-api 的 Gemini 小请求（探测“回一个字”）次次成、大请求（她回话）次次 429 / 超时，
   探测一成功就把失败清零，换一档又当没失败过 → 又被排第一、白等 80 秒。现在大请求失败记 big_fail，
   只有大请求成功才清；rank 里 big_bad_minutes 分钟内这个账号的每一档在大请求上都靠后（主模型用，看图不用）。
@@ -15,21 +15,24 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
+import re
 import os
 import statistics
 import threading
 import time
 from urllib.parse import urlparse
 
+from kaju_core.infra import store
+
 KEEP = 20  # 每个槽每种大小留最近几次
-FAIL_STREAK = 2
-COOL_MINUTES = 10.0
+FAIL_STREAK = 1
+COOL_MINUTES = 2.0
+_BACKOFF = (2, 5, 15, 30)
 
 _lock = threading.Lock()
 _state: dict = {"accounts": {}, "slots": {}}
-_mtime = 0.0
+_mtime = None
 _path_override: str | None = None  # 测试用
 
 
@@ -57,62 +60,92 @@ def account(base_url: str, api_key: str) -> str:
 
 def _load() -> None:
     global _state, _mtime
-    p = _path()
+    path = os.path.abspath(_path())
     try:
-        m = os.path.getmtime(p)
+        stat = os.stat(path)
+        stamp = (path, stat.st_mtime_ns, stat.st_size, stat.st_ino)
     except OSError:
+        stamp = (path, None)
+    if stamp == _mtime:
         return
-    if m == _mtime:
-        return
-    try:
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-        if isinstance(d, dict):
-            _state = {"accounts": dict(d.get("accounts") or {}), "slots": dict(d.get("slots") or {})}
-            _mtime = m
-    except (OSError, ValueError):
-        pass
+    data = store.read_json(path, {})
+    if not isinstance(data, dict):
+        data = {}
+    _state = {k: data.get(k) or {} for k in ("accounts", "slots")}
+    _mtime = stamp
 
 
 def _save() -> None:
-    global _mtime
-    p = _path()
     try:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_state, f, ensure_ascii=False)
-        os.replace(tmp, p)
-        _mtime = os.path.getmtime(p)
+        store.write_json(_path(), _state, indent=None)
     except OSError:
         pass
+
+
+def classify_error(why: str) -> str:
+    msg = str(why).lower()
+    if msg in ("auth_disabled", "quota_or_missing"):
+        return msg
+    auth = ("api key is disabled", "invalid_api_key", "authentication", "unauthorized", "账号已停用", "分组已停用")
+    missing = ("model_not_found", "no available route", "insufficient_quota", "does not exist")
+    if re.search(r"(?<!\d)401(?!\d)", msg) or any(x in msg for x in auth):
+        return "auth_disabled"
+    if re.search(r"(?<!\d)40[34](?!\d)", msg) or any(x in msg for x in missing):
+        return "quota_or_missing"
+    return "transient"
+
+
+def _disabled(group, key, field, now):
+    with _lock:
+        _load()
+        return _state[group].get(key, {}).get(field, 0) > (time.time() if now is None else now)
+
+
+def is_disabled(acc: str, now: float | None = None) -> bool:
+    return _disabled("accounts", acc, "disabled_until", now)
+
+
+def slot_disabled(slot: str, now: float | None = None) -> bool:
+    return _disabled("slots", slot, "slot_disabled_until", now)
 
 
 def record(acc: str, slot: str, ok: bool, secs: float, big: bool = False, why: str = "",
            now: float | None = None) -> bool:
-    """记一次结果。返回这次是不是刚好让这个账号进了冷却（调用的地方可以写一行日志）。"""
+    """仅在本次结果触发新的隔离或冷却时返回 True。"""
     now = time.time() if now is None else now
     with _lock:
         _load()
         a = _state["accounts"].setdefault(acc, {})
         s = _state["slots"].setdefault(slot, {})
         rows = s.setdefault("big" if big else "small", [])
-        rows.append([round(now, 1), 1 if ok else 0, round(float(secs), 2)])
-        del rows[:-KEEP]
+        kind = "" if ok else classify_error(why)
+        # 缺少模型并非延迟样本，其他档借用成绩时不能被它拖慢。
+        if kind != "quota_or_missing":
+            rows.append([round(now, 1), 1 if ok else 0, round(float(secs), 2)])
         cooled_now = False
         if ok:
-            a.update(streak=0, cool_until=0, last_ok=round(now, 1))
+            a.update(streak=0, cool_until=0, backoff=0, last_ok=round(now, 1))
+            if a.get("disabled_until", 0) <= now:
+                a.update(status="ok", disabled_until=0)
             if big:
                 a.pop("big_fail", None)  # 小请求（探测）成功不算数：它成不代表大请求能成
         else:
-            a["streak"] = int(a.get("streak") or 0) + 1
-            a["last_fail"] = round(now, 1)
-            a["why"] = str(why)[:120]
-            if big:
-                a["big_fail"] = round(now, 1)
-            if a["streak"] >= FAIL_STREAK and float(a.get("cool_until") or 0) <= now:
-                a["cool_until"] = round(now + COOL_MINUTES * 60, 1)
-                cooled_now = True
+            if kind == "quota_or_missing":
+                cooled_now = s.get("slot_disabled_until", 0) <= now
+                s.update(slot_disabled_until=now + 6 * 3600, why=kind)
+            elif kind == "auth_disabled":
+                cooled_now = a.get("disabled_until", 0) <= now
+                a.update(disabled_until=now + 86400, status="disabled", last_fail=now, why=kind)
+            else:
+                a.update(streak=int(a.get("streak") or 0) + 1, last_fail=now, why=kind)
+                if big:
+                    a["big_fail"] = now
+                if a["streak"] >= FAIL_STREAK and float(a.get("cool_until") or 0) <= now:
+                    step = min(a.get("backoff", 0), len(_BACKOFF) - 1)
+                    minutes = COOL_MINUTES if step == 0 else max(COOL_MINUTES, _BACKOFF[step])
+                    a.update(cool_until=now + minutes * 60, backoff=step + 1)
+                    cooled_now = True
+        del rows[:-KEEP]
         _save()
         return cooled_now
 
@@ -123,7 +156,7 @@ def cooled(acc: str, now: float | None = None) -> float:
     with _lock:
         _load()
         a = _state["accounts"].get(acc) or {}
-    return max(0.0, float(a.get("cool_until") or 0) - now)
+    return max(0.0, max(float(a.get(k) or 0) for k in ("cool_until", "disabled_until")) - now)
 
 
 def latency(slot: str, big: bool = False, n: int = 10) -> float | None:
@@ -196,7 +229,8 @@ def rank(cands: list[dict], want: str, cfg: dict, now: float | None = None) -> l
     budget = float(cfg.get("budget_high" if want == "high" else "budget_low", 25 if want == "high" else 12))
     pw = float(cfg.get("price_weight", 0.5))
     tb = float(cfg.get("think_bonus", 1.0))
-    bbm = float(cfg.get("big_bad_minutes", 0) or 0)  # 主模型默认 720（12 小时）；看图不传 = 不看
+    bbm = float(cfg.get("big_bad_minutes", 30) or 0)
+    isolated = []
     share = bool(cfg.get("share_tiers", False))
     ok, slow, cold = [], [], []
     for i, c in enumerate(cands):
@@ -216,7 +250,11 @@ def rank(cands: list[dict], want: str, cfg: dict, now: float | None = None) -> l
         if c.get("think") and c.get("think") == want:
             score += tb
         item = dict(c, est=est, score=score, order=i)
-        if left > 0:
+        disabled = is_disabled(c["account"], now)
+        if disabled or slot_disabled(c["slot"], now):
+            item["why"] = "密钥失效已隔离" if disabled else "模型不可用已隔离"
+            isolated.append(item)
+        elif left > 0:
             item["why"] = f"冷却中还有 {left / 60:.0f} 分钟"
             cold.append(item)
         elif big_bad:
@@ -236,4 +274,4 @@ def rank(cands: list[dict], want: str, cfg: dict, now: float | None = None) -> l
         for x in group:
             (later if x["account"] in seen else out).append(x)
             seen.add(x["account"])
-    return out + later + cold
+    return out + later + cold + isolated

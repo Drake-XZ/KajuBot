@@ -49,8 +49,9 @@ import time
 import zoneinfo
 from collections import Counter
 from typing import Any
-from kaju_core.slots import slot_model  # noqa: E402  每项工作一格（11-18）
+from kaju_core.slots import generate_slot  # noqa: E402  每项工作一格（11-18）
 from kaju_core import parts, paths, people  # noqa: E402
+from kaju_core.infra import store  # noqa: E402
 from kaju_core.heart import afterthought, appraise, browsed, heart, inner, relation, taste  # noqa: E402
 # 原来的 from . import bond  # noqa: E402  → 外壳里
 
@@ -61,6 +62,11 @@ MEMORIX = "astrbot_plugin_memorix"
 
 
 MAX_INNER_LOG = 40
+MAX_INNER_FAILED = 50
+MAX_INGEST_RETRIES = 5
+_INGEST_BACKOFF = (300.0, 900.0, 2700.0, 5400.0, 10800.0)  # 5m -> 15m -> 45m -> 90m -> 180m
+_FILTER_HINTS = ("filter", "blacklist", "ignored", "disabled", "chat_filtered")
+_DUP_HINTS = ("duplicate", "already exists", "already_exists", "dedup")
 
 
 DEFAULT_OWNER = os.environ.get("KAJU_OWNER_QQ", "").strip()  # 兜底；兄长正式登记在 kaju_data\self\people\people.json
@@ -205,6 +211,7 @@ class HeartMind:
         state.setdefault("next_id", 1)
         state.setdefault("inner", {})       # 聊天 → 还没写成心里话的这几轮 {umo, group, gname, session, scope, turns}
         state.setdefault("inner_log", [])   # 最近写下的心里话
+        state.setdefault("inner_failed", [])  # 连续写心里话失败的轮次（防丢死信队列）
         state.setdefault("inner_last", {})  # 聊天 → 上一段写到哪 {t1, text}（下一段不再重写）
         state.setdefault("deep", dict(relation.DEEP_START))  # 沉淀下来的倾向：怕被丢下 / 戒心
         state.setdefault("presence", {})      # QQ → {last, starts[], ret{t,gap,expected,ratio,shown}}
@@ -215,11 +222,7 @@ class HeartMind:
 
     def _save(self) -> None:
         try:
-            os.makedirs(self._dir, exist_ok=True)
-            tmp = self._path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._state, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, self._path)
+            store.write_json(self._path, self._state, indent=1)
         except Exception as exc:  # noqa: BLE001
             self.log.warning(f"kaju_heart: 存状态失败 {exc}")
 
@@ -905,10 +908,8 @@ class HeartMind:
         self._tasks[job["umo"]] = asyncio.create_task(run())
 
     async def _ask(self, system: str, prompt: str) -> str:
-        pid = await slot_model(self.body, "utils", str(self._cfg("provider_id", "")).strip())  # 每项工作一格（kaju_core/slots.py）
-        if not pid:
-            raise RuntimeError("没有可用的模型")
-        return await self.body.generate(pid, prompt, system, timeout=self._cfg("timeout_seconds", 60.0))
+        return await generate_slot(self.body, "utils", prompt, system, timeout=self._cfg("timeout_seconds", 60.0),
+                                   model=str(self._cfg("provider_id", "")).strip())
 
     async def appraise(self, job: dict) -> dict | None:
         sender = job["sender"]
@@ -1216,7 +1217,7 @@ class HeartMind:
         now = now or time.time()
         settle = self._in("settle_minutes", 10.0) * 60
         max_turns = max(2, self._in("max_turns", 12))
-        await self._retry_pending()
+        await self._retry_pending(now=now, force=force)
         async with self._lock:
             jobs = [(chat, {**seg, "turns": list(seg["turns"][:max_turns])})
                     for chat, seg in self._state["inner"].items()
@@ -1232,7 +1233,22 @@ class HeartMind:
                     cur = self._state["inner"].get(chat)
                     if cur is not None:
                         cur["fails"] = int(cur.get("fails", 0)) + 1
-                        if cur["fails"] >= 3:  # 连着失败 3 次：这几轮不记了
+                        if cur["fails"] >= 3:  # 连着失败 3 次：移入持久化失败队列，既不阻塞新对话也不丢失原轮次
+                            failed_item = {
+                                "t": now,
+                                "chat": chat,
+                                "group": seg.get("group", ""),
+                                "gname": seg.get("gname", ""),
+                                "umo": seg.get("umo", ""),
+                                "session": seg.get("session", ""),
+                                "scope": seg.get("scope", ""),
+                                "turns": list(seg["turns"]),
+                                "error": str(exc)[:300],
+                                "fails": cur["fails"],
+                                "status": "failed",
+                            }
+                            failed = self._state.setdefault("inner_failed", [])
+                            self._state["inner_failed"] = (failed + [failed_item])[-MAX_INNER_FAILED:]
                             del cur["turns"][:n]
                             cur["fails"] = 0
                             if not cur["turns"]:
@@ -1255,8 +1271,42 @@ class HeartMind:
                     written.append(entry)
                 self._save()
         for e in written:
-            self.log.info(f"kaju_heart: 心里记下（{e['chat']}，{e['n']} 轮，memorix {e.get('hash', '')[:8] or '没存上'}）{e['text']}")
+            status = e.get("ingest_status") or ("stored" if e.get("hash") else "pending")
+            self.log.info(f"kaju_heart: 心里记下（{e['chat']}，{e['n']} 轮，memorix {e.get('hash', '')[:8] or status}）{e['text']}")
         return written
+
+    def requeue_failed_inner(self, chat: str = "") -> int:
+        """把 inner_failed 里的失败批次放回活跃队列等待重新生成。"""
+        failed = list(self._state.get("inner_failed") or [])
+        if not failed:
+            return 0
+        kept, moved = [], 0
+        for item in failed:
+            if not isinstance(item, dict) or not item.get("turns"):
+                continue
+            c = str(item.get("chat") or "")
+            if chat and c != chat:
+                kept.append(item)
+                continue
+            seg = self._state["inner"].get(c)
+            if seg is None:
+                seg = self._state["inner"][c] = {
+                    "umo": item.get("umo", ""),
+                    "group": item.get("group", ""),
+                    "turns": [],
+                }
+            for k in ("session", "scope", "gname", "umo", "group"):
+                if item.get(k) and not seg.get(k):
+                    seg[k] = item[k]
+            merged = list(item["turns"]) + list(seg.get("turns") or [])
+            merged.sort(key=lambda x: float(x.get("t") or 0))
+            seg["turns"] = merged[-60:]
+            seg.pop("fails", None)
+            moved += 1
+        if moved:
+            self._state["inner_failed"] = kept
+            self._save()
+        return moved
 
     async def _write_one(self, chat: str, seg: dict, now: float) -> dict | None:
         turns = seg["turns"]
@@ -1303,18 +1353,59 @@ class HeartMind:
                  "emos": [t["emo"] for t in turns if t.get("emo") and t["emo"] != "平静"][:8],
                  "umo": seg.get("umo", ""), "group": group, "session": seg.get("session", ""),
                  "scope": seg.get("scope", ""), "people": sorted(labels), "names": sorted(set(labels.values()))}
-        entry["hash"] = await self._ingest(entry) if self._in("store_memorix", True) else ""
-        if not entry["hash"] and self._in("store_memorix", True):
-            entry["tries"] = 1
+        if self._in("store_memorix", True):
+            status, hash_id, reason = await self._ingest_detail(entry)
+            self._apply_ingest_result(entry, status, hash_id, reason, now)
+        else:
+            entry["hash"] = ""
+            entry["ingest_status"] = "disabled"
         return entry
 
-    async def _ingest(self, e: dict) -> str:
-        """存进 memorix：来源 chat_summary:<会话>，跟这个聊天的总结放在一起（只在这个聊天里被检索到）。"""
+    def _memorix_ready(self) -> bool:
+        mx = self._memorix()
+        return getattr(mx, "ingest_service", None) is not None if mx is not None else False
+
+    def _apply_ingest_result(self, entry: dict, status: str, hash_id: str, reason: str, now: float) -> None:
+        if status == "stored":
+            entry["hash"] = hash_id
+            entry["ingest_status"] = "stored"
+            entry.pop("tries", None)
+            entry.pop("last_error", None)
+            entry.pop("next_retry_at", None)
+        elif status == "filtered":
+            entry["hash"] = "-"
+            entry["ingest_status"] = "filtered"
+            if reason:
+                entry["last_error"] = reason
+            entry.pop("tries", None)
+            entry.pop("next_retry_at", None)
+        elif status == "duplicate":
+            entry["hash"] = hash_id or "-"
+            entry["ingest_status"] = "duplicate"
+            if reason:
+                entry["last_error"] = reason
+            entry.pop("tries", None)
+            entry.pop("next_retry_at", None)
+        else:
+            tries = int(entry.get("tries", 0)) + 1
+            entry["tries"] = tries
+            entry["hash"] = ""
+            entry["last_error"] = reason or "transient_error"
+            if tries >= MAX_INGEST_RETRIES:
+                entry["ingest_status"] = "failed_ingest"
+                entry.pop("next_retry_at", None)
+            else:
+                delay = _INGEST_BACKOFF[min(tries - 1, len(_INGEST_BACKOFF) - 1)]
+                entry["ingest_status"] = "pending_retry"
+                entry["next_retry_at"] = now + delay
+
+    async def _ingest_detail(self, e: dict) -> tuple[str, str, str]:
+        """存进 memorix，明确区分 stored / filtered / duplicate / transient_error。"""
         mx = self._memorix()
         svc = getattr(mx, "ingest_service", None) if mx is not None else None
         if svc is None:
             self.log.info("kaju_heart: memorix 没加载，心里话先留在这里，下次再存")
-            return ""
+            return ("transient_error", "", "memorix_unavailable")
         group = e.get("group", "")
         session = e.get("session") or group or e["chat"][1:]
         try:
@@ -1329,23 +1420,74 @@ class HeartMind:
             )
         except Exception as exc:  # noqa: BLE001
             self.log.warning(f"kaju_heart: 心里话存进 memorix 失败: {exc}")
-            return ""
-        ids = (res or {}).get("stored_ids") or []
-        if not ids:
-            self.log.info(f"kaju_heart: memorix 没收这段心里话（{(res or {}).get('detail') or (res or {}).get('reason') or res}）")
-            return "-"  # 这个聊天被 memorix 过滤掉了：不再重试
-        return str(ids[0])
+            return ("transient_error", "", f"{type(exc).__name__}: {exc}"[:200])
+        if not isinstance(res, dict):
+            self.log.warning(f"kaju_heart: memorix 返回了非字典结果（{type(res).__name__}），稍后重试")
+            return ("transient_error", "", f"invalid_response:{type(res).__name__}")
+        ids = res.get("stored_ids") or []
+        if ids and str(ids[0]).strip():
+            return ("stored", str(ids[0]), "")
+        reason = str(res.get("detail") or res.get("reason") or res.get("status") or "").strip()
+        haystack = f"{res.get('detail', '')} {res.get('reason', '')} {res.get('status', '')}".lower()
+        if res.get("filtered") is True or res.get("skipped") is True or any(k in haystack for k in _FILTER_HINTS):
+            self.log.info(f"kaju_heart: memorix 过滤了这段心里话（{reason or res}）")
+            return ("filtered", "-", reason or "filtered")
+        if res.get("duplicate") is True or any(k in haystack for k in _DUP_HINTS):
+            existing = str(res.get("existing_id") or res.get("id") or res.get("hash") or "-")
+            self.log.info(f"kaju_heart: memorix 已有重复心里话（{reason or existing}）")
+            return ("duplicate", existing, reason or "duplicate")
+        self.log.warning(f"kaju_heart: memorix 返回空 stored_ids 且无过滤/去重标记（{reason or res}），进入重试")
+        return ("transient_error", "", reason or "empty_stored_ids")
 
-    async def _retry_pending(self) -> None:
-        todo = [e for e in self._state["inner_log"] if not e.get("hash") and 0 < int(e.get("tries", 0)) < 4]
+    async def _ingest(self, e: dict) -> str:
+        """兼容旧调用方：stored 返回 hash，filtered/duplicate 返回 hash 或 '-'，瞬时故障返回 ''。"""
+        status, hash_id, _ = await self._ingest_detail(e)
+        return hash_id if status in ("stored", "filtered", "duplicate") else ""
+
+    async def _retry_pending(self, now: float | None = None, force: bool = False) -> None:
+        now = time.time() if now is None else float(now)
+        ready = self._memorix_ready()
+        todo = []
+        for e in self._state["inner_log"]:
+            st = e.get("ingest_status")
+            tries = int(e.get("tries", 0))
+            if st in ("stored", "filtered", "duplicate", "failed_ingest", "disabled"):
+                continue
+            if st == "pending_retry":
+                due = force or now >= float(e.get("next_retry_at") or 0) or (
+                    e.get("last_error") == "memorix_unavailable" and ready
+                )
+                if tries < MAX_INGEST_RETRIES and due:
+                    todo.append(e)
+            elif not st and not e.get("hash") and 0 < tries < MAX_INGEST_RETRIES:
+                todo.append(e)
         for e in todo:
-            h = await self._ingest(e)
+            status, hash_id, reason = await self._ingest_detail(e)
             async with self._lock:
-                e["tries"] = int(e.get("tries", 0)) + 1
-                if h:
-                    e["hash"] = h
-                    e.pop("tries", None)
+                self._apply_ingest_result(e, status, hash_id, reason, now)
                 self._save()
+
+    async def retry_failed_ingests(self, now: float | None = None) -> int:
+        """重放 inner_log 里 failed_ingest / pending_retry 的心里话，返回本次成功入库条数。"""
+        now = time.time() if now is None else float(now)
+        targets = [
+            e for e in self._state["inner_log"]
+            if e.get("ingest_status") in ("failed_ingest", "pending_retry")
+            or (not e.get("ingest_status") and not e.get("hash") and int(e.get("tries", 0)) > 0)
+        ]
+        stored = 0
+        for e in targets:
+            was_failed = e.get("ingest_status") == "failed_ingest"
+            status, hash_id, reason = await self._ingest_detail(e)
+            async with self._lock:
+                if status == "stored":
+                    stored += 1
+                self._apply_ingest_result(e, status, hash_id, reason, now)
+                if status == "transient_error" and was_failed:
+                    e["ingest_status"] = "failed_ingest"
+                    e.pop("next_retry_at", None)
+                self._save()
+        return stored
 
     # ------------------------------------------------------------ commands
     def _describe(self, qq: str, show_number: bool) -> str:
@@ -1446,11 +1588,24 @@ class HeartMind:
             now = time.time()
             lines = []
             for e in self._state["inner_log"][-6:][::-1]:
-                where = "没存上" if not e.get("hash") else ("memorix 没收" if e["hash"] == "-" else "")
+                st = e.get("ingest_status")
+                if st == "filtered" or (not st and e.get("hash") == "-"):
+                    where = "memorix 过滤"
+                elif st == "duplicate":
+                    where = "memorix 重复"
+                elif st == "failed_ingest":
+                    where = "入库失败待重放"
+                elif st == "pending_retry" or not e.get("hash"):
+                    where = "待重试入库"
+                else:
+                    where = ""
                 lines.append(f"· {_ago(now - e['t'])}（{e['chat']}，{e['n']} 轮{('，' + where) if where else ''}）{e['text']}")
             waiting = {c: len(s.get("turns") or []) for c, s in self._state["inner"].items() if s.get("turns")}
             if waiting:
                 lines.append("还没写的：" + "、".join(f"{c} {n} 轮" for c, n in waiting.items()))
+            failed_n = len(self._state.get("inner_failed") or [])
+            if failed_n:
+                lines.append(f"生成失败暂存队列：{failed_n} 批")
             yield event.plain_result("\n".join(lines) or "还没记下过心里话")
             return
         if action == "重置":

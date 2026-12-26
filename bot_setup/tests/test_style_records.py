@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -41,6 +42,9 @@ def clear():
 
 class RecordTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        env = patch.dict(os.environ, STUB_DATA=DATA)
+        env.start()
+        self.addCleanup(env.stop)
         clear()
 
     def make(self, writer="兄长大人辛苦啦，佳树给你留了热汤哦", guard=(False, "", True), cfg=None):

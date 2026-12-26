@@ -13,6 +13,7 @@ Memorix 管"知道什么"（事实、人物关系，按语义检索），这里�
 """
 
 import asyncio
+from kaju_core.slots import generate_slot
 import datetime as dt
 import json
 import os
@@ -489,7 +490,7 @@ class Diary:
 
     # ------------------------------------------------------------ generation
     async def _ask(self, system: str, prompt: str) -> str:
-        return await self.body.think(prompt, system, timeout=float(self.cfg().get("timeout_seconds", 180)))
+        return await generate_slot(self.body, "diary", prompt, system, timeout=float(self.cfg().get("timeout_seconds", 180)))
 
     def _transcript(self, recs: list[dict], budget: int) -> str:
         chats: dict[str, list[dict]] = {}

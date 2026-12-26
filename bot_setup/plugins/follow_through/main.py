@@ -18,6 +18,15 @@ import copy
 import functools
 import uuid
 from kaju_core import parts
+from kaju_core.actions.ledger import (
+    STATUS_FAILED_CLEAN,
+    STATUS_SKIPPED,
+    STATUS_SUCCEEDED,
+    STATUS_SUPERSEDED,
+    STATUS_UNCERTAIN_TIMEOUT,
+    FollowThroughLedger,
+    make_job_id,
+)
 import json
 import os
 import re
@@ -45,6 +54,23 @@ class Action:
     user_ask: re.Pattern | None = None  # 只有对方提出要求时才核对（避免对随口一句"记住啦"也大动干戈）
     silent: bool = False  # 补做成功后不必再发消息（她已经说过了，比如"记住了"）
     retract_unasked: bool = False  # 没人要求、没做却说做了：删掉这句，而不是去补做
+    side_effect: bool = True  # 有外部写入/发消息等副作用时，触发后绝不切换 provider 重跑
+
+
+READ_ONLY_TOOLS: tuple[str, ...] = (
+    "search_chat_log",
+    "web_search",
+    "deepseek_fetch",
+    "tavily_",
+    "exa_",
+    "firecrawl_",
+    "bocha",
+    "search_",
+    "qzone_activity",
+    "peek_group_chat",
+    "recall_shared_file",
+    "recall_knowledge",
+)
 
 
 ACTIONS: tuple[Action, ...] = (
@@ -53,6 +79,7 @@ ACTIONS: tuple[Action, ...] = (
         promise=re.compile(r"(查|翻|找|搜|看|核对|核实).{0,10}(聊天记录|群聊记录|群记录|原话|原文|聊天历史|消息记录)"),
         claim=re.compile(r"(聊天记录|群聊记录|原话|聊天历史|消息记录).{0,8}(有|查到|找到|说过|看过|查过|写着)|"
                          r"(查到|翻到|找到|看过|查过).{0,8}(原话|聊天记录|消息记录)"),
+        side_effect=False,
     ),
     Action(
         "search",
@@ -68,6 +95,7 @@ ACTIONS: tuple[Action, ...] = (
             r"|(去|先)(看看|看一下|看一眼|点开|点进去|打开)"
         ),
         claim=re.compile(r"(查|搜)(到|过)(了|啦)"),
+        side_effect=False,
     ),
     Action(
         "qzone",
@@ -208,6 +236,44 @@ def _tool_matches(name: str, prefixes: tuple[str, ...]) -> bool:
     return any(name == p if p == "search_chat_log" else name.startswith(p) for p in prefixes)
 
 
+def is_side_effect_tool(name: str) -> bool:
+    """Whether invoking tool `name` may cause external side effects (posting, sending, writing)."""
+    name = str(name or "").strip()
+    if not name:
+        return False
+    return not _tool_matches(name, READ_ONLY_TOOLS)
+
+
+class UncertainExecutionError(RuntimeError):
+    """Raised when a side-effecting tool already started or returned a receipt before timeout/error."""
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        receipts: list[dict] | None = None,
+        provider_id: str = "",
+        executed_tools: list[str] | None = None,
+    ):
+        super().__init__(reason)
+        self.reason = reason
+        self.receipts = list(receipts or [])
+        self.provider_id = provider_id
+        self.executed_tools = list(executed_tools or [])
+
+
+def _format_receipts(calls: list, now: float | None = None) -> list[dict]:
+    ts = round(time.time() if now is None else float(now), 3)
+    out = []
+    for c in calls:
+        if isinstance(c, ToolReceipt):
+            out.append({"name": c.name, "ok": bool(c.completed), "verified": bool(c.verified), "ts": ts})
+        elif isinstance(c, dict):
+            ok = bool(c.get("ok", False))
+            out.append({"name": str(c.get("name", "")), "ok": ok, "verified": bool(c.get("verified", ok)), "ts": ts})
+    return out
+
+
 _MEME_TAG = re.compile(r"&&[^&\n]{1,60}&&")
 
 
@@ -288,11 +354,12 @@ class ToolReceipt:
 
 
 class _ReceiptHooks:
-    """tool_loop_agent 默认使用空钩子。仅收工具回执，不重复触发主轮回复。"""
+    """tool_loop_agent 默认使用空钩子。仅收工具回执与副作用启动痕迹，不重复触发主轮回复。"""
 
     def __init__(self, event, record):
         self.event = event
         self.record = record
+        self.started: list[str] = []
 
     async def on_agent_begin(self, run_context):
         pass
@@ -301,7 +368,9 @@ class _ReceiptHooks:
         pass
 
     async def on_tool_start(self, run_context, tool, tool_args):
-        pass
+        name = str(getattr(tool, "name", "") or "")
+        if name:
+            self.started.append(name)
 
     async def on_tool_end(self, run_context, tool, tool_args, tool_result):
         await self.record(self.event, tool, tool_args, tool_result)
@@ -336,6 +405,20 @@ class FollowThrough(Star):
         self._last_follow_up: dict[str, float] = {}
         self._tasks: set[asyncio.Task] = set()
         self._turns = {}
+        self.ledger = self._init_ledger()
+
+    def _init_ledger(self) -> FollowThroughLedger:
+        path = self.config.get("ledger_path")
+        if not path:
+            try:
+                from kaju_core import paths
+                path = os.path.join(paths.self_dir("follow_through"), "jobs.json")
+            except Exception:  # noqa: BLE001
+                path = None
+        ledger = FollowThroughLedger(path=path)
+        if ledger.reconciled:
+            logger.warning(f"follow_through: 启动对账遗留执行中任务 {len(ledger.reconciled)} 条: {ledger.reconciled}")
+        return ledger
 
     # ---------- hooks ----------
     @filter.on_llm_request(priority=-100)  # 最后执行，拿到其它插件注入后的完整人设
@@ -471,6 +554,29 @@ class FollowThrough(Star):
         if now - self._last_follow_up.get(umo, 0) < float(self.config.get("cooldown_seconds", 30)):
             logger.info(f"follow_through: {mode} needed but in cooldown ({umo})")
             return
+        kind = "follow_up" if mode == "do" else "correct"
+        action_keys = [a.key for a in missing] if mode == "do" else [c.name for c in failures]
+        has_side_effect = (
+            any(a.side_effect for a in missing)
+            if mode == "do"
+            else any(is_side_effect_tool(c.name) for c in failures)
+        )
+        job_id = make_job_id(kind, snap["chat"], snap.get("turn_id") or reply[:80], action_keys)
+        if not self.ledger.claim(
+            job_id,
+            kind=kind,
+            chat=snap["chat"],
+            umo=umo,
+            turn_id=snap.get("turn_id", ""),
+            actions=action_keys,
+            has_side_effect=has_side_effect,
+            now=now,
+        ):
+            logger.info(f"follow_through: 跳过重复任务 {job_id} ({kind}, {action_keys})")
+            return
+        snap["job_id"] = job_id
+        snap["job_kind"] = kind
+        snap["has_side_effect"] = has_side_effect
         self._last_follow_up[umo] = now
         event.set_extra("_ft_background", True)
         event.set_extra("_ft_req", None)  # 同一条消息只处理一次
@@ -556,7 +662,8 @@ class FollowThrough(Star):
         return []
 
     async def _run_agent(self, event: AstrMessageEvent, snap: dict, reply: str, prompt: str, tools):
-        """按挑模型的顺序试：每家最多 attempt_seconds 秒，卡住就换下一家；总共不超过 timeout_seconds（超了抛 TimeoutError）。"""
+        """按挑模型的顺序试：每家最多 attempt_seconds 秒，卡住就换下一家；
+        若已触发副作用工具（启动或收到回执），立刻终止回退并抛出 UncertainExecutionError。"""
         umo = event.unified_msg_origin
         default = await self.context.get_current_chat_provider_id(umo)
         order = self._router_order() or [default]
@@ -570,12 +677,24 @@ class FollowThrough(Star):
         per = float(self.config.get("attempt_seconds", 70))
         start = time.monotonic()
         offset = len(event.get_extra("_ft_calls") or [])
-        hooks = _ReceiptHooks(event, self.record_tool)
         last: BaseException | None = None
         for pid in pids:
             left = total - (time.monotonic() - start)
             if left < 10:
                 break
+            attempt_offset = len(event.get_extra("_ft_calls") or [])
+            hooks = _ReceiptHooks(event, self.record_tool)
+
+            def _side_effect_tools() -> list[str]:
+                new_calls = (event.get_extra("_ft_calls") or [])[attempt_offset:]
+                started_se = [n for n in hooks.started if is_side_effect_tool(n)]
+                receipt_se = [
+                    c.name if isinstance(c, ToolReceipt) else str(c.get("name", ""))
+                    for c in new_calls
+                    if is_side_effect_tool(c.name if isinstance(c, ToolReceipt) else str(c.get("name", "")))
+                ]
+                return sorted(set(started_se + receipt_se))
+
             try:
                 resp = await asyncio.wait_for(
                     self.context.tool_loop_agent(
@@ -591,7 +710,18 @@ class FollowThrough(Star):
                     ),
                     timeout=min(per, left),
                 )
-            except Exception as exc:  # noqa: BLE001 - 这家不行换下一家
+            except Exception as exc:  # noqa: BLE001 - 未触发副作用时换下一家
+                se_tools = _side_effect_tools()
+                if se_tools:
+                    all_calls = (event.get_extra("_ft_calls") or [])[offset:]
+                    reason = f"{pid} 触发副作用工具 {','.join(se_tools)} 后发生 {type(exc).__name__}"
+                    logger.warning(f"follow_through: {reason}，立即停止多模型回退")
+                    raise UncertainExecutionError(
+                        reason,
+                        receipts=_format_receipts(all_calls),
+                        provider_id=pid,
+                        executed_tools=se_tools,
+                    ) from exc
                 last = exc
                 logger.info(f"follow_through: 补做用 {pid} 没成（{type(exc).__name__}），换下一家")
                 continue
@@ -603,16 +733,71 @@ class FollowThrough(Star):
                     if not verified and not re.search(r"没.{0,5}(查|找|翻|核实)|无法|不确定|重名|超时|失败|分不清|查不到|找不到", text):
                         return ""
                 return text
+            se_tools = _side_effect_tools()
+            if se_tools:
+                all_calls = (event.get_extra("_ft_calls") or [])[offset:]
+                reason = f"{pid} 触发副作用工具 {','.join(se_tools)} 后回复为空"
+                logger.warning(f"follow_through: {reason}，立即停止多模型回退")
+                raise UncertainExecutionError(
+                    reason,
+                    receipts=_format_receipts(all_calls),
+                    provider_id=pid,
+                    executed_tools=se_tools,
+                )
             logger.info(f"follow_through: 补做用 {pid} 什么都没说，换下一家")
         if isinstance(last, Exception) and not isinstance(last, asyncio.TimeoutError):
             raise last
         raise asyncio.TimeoutError()
 
+    def _ensure_claimed(self, event: AstrMessageEvent, snap: dict, kind: str, reply: str,
+                        action_keys: list[str], has_side_effect: bool) -> str | None:
+        job_id = snap.get("job_id")
+        if job_id:
+            return str(job_id)
+        chat = snap.get("chat") or (
+            f"g{event.get_group_id()}" if event.get_group_id() else f"p{event.get_sender_id()}"
+        )
+        job_id = make_job_id(kind, chat, snap.get("turn_id") or reply[:80], action_keys)
+        if not self.ledger.claim(
+            job_id,
+            kind=kind,
+            chat=chat,
+            umo=snap.get("umo") or event.unified_msg_origin,
+            turn_id=snap.get("turn_id", ""),
+            actions=action_keys,
+            has_side_effect=has_side_effect,
+        ):
+            logger.info(f"follow_through: 跳过重复任务 {job_id} ({kind}, {action_keys})")
+            return None
+        snap["job_id"] = job_id
+        snap["has_side_effect"] = has_side_effect
+        return job_id
+
+    def _finish_delivery(self, job_id: str, text: str, outcome: str, receipts: list[dict]) -> None:
+        upper = (text or "").upper()
+        if not text or "[SKIP]" in upper:
+            self.ledger.finish(job_id, STATUS_SKIPPED, receipts=receipts, delivered=False)
+        elif "[DONE]" in upper:
+            self.ledger.finish(job_id, STATUS_SUCCEEDED, receipts=receipts, delivered=False)
+        elif outcome == "delivered":
+            self.ledger.finish(job_id, STATUS_SUCCEEDED, receipts=receipts, delivered=True)
+        elif outcome == "superseded":
+            self.ledger.finish(job_id, STATUS_SUPERSEDED, receipts=receipts, error="turn_superseded", delivered=False)
+        else:
+            self.ledger.finish(job_id, STATUS_SKIPPED, receipts=receipts, error=outcome, delivered=False)
+
     async def _follow_up(self, event: AstrMessageEvent, snap: dict, reply: str, missing: list[Action]) -> None:
+        action_keys = [a.key for a in missing]
+        has_side_effect = any(a.side_effect for a in missing)
+        job_id = self._ensure_claimed(event, snap, "follow_up", reply, action_keys, has_side_effect)
+        if not job_id:
+            return
+        offset = len(event.get_extra("_ft_calls") or [])
         try:
             # 先让第一句话发出去，再开始做
             await asyncio.sleep(float(self.config.get("delay_seconds", 3)))
             if not await self._current(snap):
+                self.ledger.finish(job_id, STATUS_SUPERSEDED, error="turn_superseded", delivered=False)
                 return
             prefixes = tuple(p for a in missing for p in a.tools)
             if any(a.key == "remind" for a in missing):
@@ -620,6 +805,7 @@ class FollowThrough(Star):
             tools = self._pick_tools(snap, prefixes)
             if tools is None:
                 logger.warning("follow_through: 找不到对应工具，跳过补做")
+                self.ledger.finish(job_id, STATUS_SKIPPED, error="no_tools", delivered=False)
                 return
             all_silent = all(a.silent for a in missing)
             silent_hint = (
@@ -631,8 +817,21 @@ class FollowThrough(Star):
                 silent_hint=silent_hint,
             )
             text = await self._run_agent(event, snap, reply, prompt, tools)
-            await self._deliver(event, text, snap)
+            receipts = _format_receipts((event.get_extra("_ft_calls") or [])[offset:])
+            outcome = await self._deliver(event, text, snap)
+            self._finish_delivery(job_id, text, outcome, receipts)
+        except UncertainExecutionError as exc:
+            self.ledger.finish(
+                job_id,
+                STATUS_UNCERTAIN_TIMEOUT,
+                receipts=exc.receipts,
+                error=exc.reason,
+                delivered=False,
+            )
+            logger.warning(f"follow_through: 副作用补做结果不确定（{exc.reason}），禁止向用户盲报失败")
         except asyncio.TimeoutError:
+            receipts = _format_receipts((event.get_extra("_ft_calls") or [])[offset:])
+            self.ledger.finish(job_id, STATUS_FAILED_CLEAN, receipts=receipts, error="timeout", delivered=False)
             logger.warning("follow_through: 补做超时")
             # 只给意思，说法交给回复器（kaju_style polish）
             # 11-19：原来写“请对方等一下”，回复器照着前文她那句写回成“这就去查”，核对连拦 4 遍，什么都没发出去。
@@ -645,20 +844,42 @@ class FollowThrough(Star):
                 snap,
             )
         except Exception as exc:  # noqa: BLE001
+            receipts = _format_receipts((event.get_extra("_ft_calls") or [])[offset:])
+            self.ledger.finish(job_id, STATUS_FAILED_CLEAN, receipts=receipts, error=repr(exc), delivered=False)
             logger.warning(f"follow_through: 补做失败: {exc!r}")
 
     async def _correct(self, event: AstrMessageEvent, snap: dict, reply: str, failures: list[ToolReceipt]) -> None:
+        action_keys = [f.name for f in failures]
+        has_side_effect = any(is_side_effect_tool(f.name) for f in failures)
+        job_id = self._ensure_claimed(event, snap, "correct", reply, action_keys, has_side_effect)
+        if not job_id:
+            return
+        offset = len(event.get_extra("_ft_calls") or [])
         try:
             await asyncio.sleep(float(self.config.get("delay_seconds", 3)))
             if not await self._current(snap):
+                self.ledger.finish(job_id, STATUS_SUPERSEDED, error="turn_superseded", delivered=False)
                 return
             names = tuple({f.name for f in failures})
             tools = self._pick_tools(snap, names, retry=True)
             desc = "；".join(f"{f.name} 返回：{f.result[:120]}" for f in failures[:3])
             prompt = CORRECTION_PROMPT.format(reply=reply[:80], failures=desc)
             text = await self._run_agent(event, snap, reply, prompt, tools)
-            await self._deliver(event, text, snap)
+            receipts = _format_receipts((event.get_extra("_ft_calls") or [])[offset:])
+            outcome = await self._deliver(event, text, snap)
+            self._finish_delivery(job_id, text, outcome, receipts)
+        except UncertainExecutionError as exc:
+            self.ledger.finish(
+                job_id,
+                STATUS_UNCERTAIN_TIMEOUT,
+                receipts=exc.receipts,
+                error=exc.reason,
+                delivered=False,
+            )
+            logger.warning(f"follow_through: 副作用更正结果不确定（{exc.reason}），停止回退")
         except Exception as exc:  # noqa: BLE001
+            receipts = _format_receipts((event.get_extra("_ft_calls") or [])[offset:])
+            self.ledger.finish(job_id, STATUS_FAILED_CLEAN, receipts=receipts, error=repr(exc), delivered=False)
             logger.warning(f"follow_through: 更正失败: {exc!r}")
 
     def _style(self):
@@ -726,33 +947,37 @@ class FollowThrough(Star):
                 logger.warning(f"follow_through: 记账失败 {exc!r}")
         logger.warning(f"follow_through: 分段已发送，日志未写入 {snap['task_id']}:{i}")
 
-    async def _deliver(self, event: AstrMessageEvent, text: str, snap: dict | None = None) -> None:
+    async def _deliver(self, event: AstrMessageEvent, text: str, snap: dict | None = None) -> str:
         if not text or any(flag in text.upper() for flag in ("[SKIP]", "[DONE]")):
-            return
-        if snap is None or self._paused(event) or not self.config.get("writer_only", True):
-            return
+            return "skipped"
+        if snap is None or not self.config.get("writer_only", True):
+            return "skipped"
+        if self._paused(event):
+            return "paused"
         tracked = bool(snap.get("umo") and snap.get("cid") and snap.get("turn_id"))
         umo = snap.get("umo") or event.unified_msg_origin
         if tracked and event.unified_msg_origin != snap["umo"]:
-            return
+            return "superseded"
         snap.setdefault("umo", umo)
         snap.setdefault("chat", f"g{event.get_group_id()}" if event.get_group_id() else f"p{event.get_sender_id()}")
         snap.setdefault("task_id", uuid.uuid4().hex)
         snap.setdefault("turn_id", "")
         async with snap.setdefault("delivery_lock", asyncio.Lock()):
             if tracked and not await self._current(snap):
-                return
+                return "superseded"
             if "lines" not in snap:
                 lines = await self._voice(event, text, snap)
                 if not lines or any(flag in ln.upper() for ln in lines for flag in ("[SKIP]", "[DONE]")):
-                    return
+                    return "skipped"
                 snap["lines"] = tuple(lines)
             sent = snap.setdefault("sent", {})
             try:
                 for i, line in enumerate(snap["lines"]):
                     if i not in sent:
-                        if (tracked and not await self._current(snap)) or self._paused(event):
-                            break
+                        if tracked and not await self._current(snap):
+                            return "delivered" if sent else "superseded"
+                        if self._paused(event):
+                            return "delivered" if sent else "paused"
                         res = await self.context.send_message(umo, MessageChain().message(line))
                         if res is False:
                             break
@@ -764,6 +989,7 @@ class FollowThrough(Star):
                 except TypeError:
                     if sent:
                         await self._append_to_history(umo, "\n".join(sent[i] for i in sorted(sent)))
+            return "delivered" if sent else "skipped"
 
     @staticmethod
     def _clean(text: str) -> str:
