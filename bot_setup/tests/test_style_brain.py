@@ -578,7 +578,9 @@ class Replan(unittest.IsolatedAsyncioTestCase):
     def test_replyer_examples_replace_slash_with_newline(self):
         from kaju_core.voice import replyer
         s = replyer.system_prompt([{"situation": "第一句 / 第二句", "line": "兄长大人辛苦了 / 好好休息呀"}], ["- 爱操心"])
-        self.assertNotIn(" / ", s)
+        examples = s.removeprefix(replyer.system_prompt([], ["- 爱操心"]))
+        self.assertNotIn(" / ", examples)
+        self.assertIn("第一句 第二句", examples)
         self.assertIn("兄长大人辛苦了\n  好好休息呀", s)
 
 

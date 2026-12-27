@@ -72,6 +72,29 @@ MODEL_ERROR = re.compile(r"^(LLM 响应错误|All chat models|All available chat
                          r"No messages remain for the LLM)")
 
 
+_MEDIA_LABELS = {"Image in this message": "图片", "Video": "视频", "Voice": "语音", "File": "文件"}
+
+
+def _media_summary(req: Request) -> str:
+    summary = ""
+    for part in getattr(req, "extra_user_content_parts", None) or []:
+        text = (getattr(part, "text", "") or "").strip()
+        match = re.match(r"\[(Image in this message|Video|Voice|File):\s*([^\]]+)\]", text)
+        if not match:
+            continue
+        kind, description = match.groups()
+        description = " ".join(description.split())
+        if not description or re.search(r"Image Attachment:|<system_reminder>|【长期记忆】|[A-Za-z]:[\\/]|^[/\\]", description):
+            continue
+        label = _MEDIA_LABELS[kind]
+        prefix = (" " if summary else "") + f"[{label}："
+        available = 160 - len(summary) - len(prefix) - 1
+        if available < 1:
+            break
+        summary += prefix + description[:available] + "]"
+    return summary
+
+
 class StyleMind:
     """KajuStyle 的逻辑（AstrBot 外壳在 plugins\\kaju_style\\main.py；只认 self.body = kaju_core.body.Body）。"""
 
@@ -467,7 +490,7 @@ class StyleMind:
 
     def _long_ctx(self, event: Turn, title_of, sender_title: str, current: str,
                   max_lines: int = longctx.MAX_LINES, max_chars: int = longctx.MAX_CHARS,
-                  me: str = "佳树", rich: bool = False) -> list[str] | None:
+                  me: str = "佳树", rich: bool = False, media: str = "") -> list[str] | None:
         """回复器看的前文：kaju_life 的聊天记录里这一句之前的最后几行（带时间、换天插日期，格式见 longctx.py），
         最后一行是对方这一句（current，含引用）。拿不到记录 → None（用短的）。"""
         life = self.body.find("log_own")
@@ -485,7 +508,12 @@ class StyleMind:
         if rich and hasattr(event, "set_extra"):
             event.set_extra("_ks_rw_example_source", self._example_source(event, current, hit))
         if rich and hit:  # 这一句也带上引用 / @她 / 图片内容（引用从记录里拿，不用 current 后面拼的那段）
-            current = longctx.marked({**hit, "x": (event.message_str or "").replace("\n", " / ")[:160]}, title_of, me)
+            if media:
+                # 本轮摘要已含图片描述，保留记录中的引用和 @，避免重复追加图片。
+                hit = {**hit, "x": media, "cap": []}
+            else:
+                hit = {**hit, "x": (event.message_str or "").replace("\n", " / ")[:160]}
+            current = longctx.marked(hit, title_of, me)
         after = [r for r in recs[end + 1:] if str(r.get("u")) == "self"] if hit is not None else []
         return longctx.from_log(recs[:end], title_of, current=(day, hm, sender_title, current),
                                 max_lines=max_lines, max_chars=max_chars, me=me, rich=rich, after=after)
@@ -744,7 +772,9 @@ class StyleMind:
             quote = next((m for p in (getattr(req, "extra_user_content_parts", None) or [])
                           if (m := rewrite.QUOTE.search(getattr(p, "text", "") or ""))), None)
             quoted = f"（引用{quote.group(1) or '身份不明'}：{quote.group(2).strip()[:80]}）" if quote else ""
-            current = (event.message_str or "").replace("\n", " / ")[:160] + quoted
+            text = event.message_str or ""
+            media = _media_summary(req) if not text.strip() else ""
+            current = (media or text.replace("\n", " / ")[:160]) + quoted
             ctx.append(f"{sender_title}：" + current)
             event.set_extra("_ks_rw_example_source", self._example_source(event, current, None))
             event.set_extra("_ks_rw_ctx", ctx)
@@ -761,7 +791,7 @@ class StyleMind:
             if n > 0:
                 try:
                     rc = self._long_ctx(event, title_of, sender_title, current, max_lines=n,
-                                        max_chars=n * longctx.LINE_CHARS, me=replyer.ME_LABEL, rich=True)
+                                        max_chars=n * longctx.LINE_CHARS, me=replyer.ME_LABEL, rich=True, media=media)
                 except Exception as e:  # noqa: BLE001  拿不到就用短的那份
                     self.log.info(f"kaju_style: 回复器的前文没拿到（用短的） {type(e).__name__}: {e}")
             event.set_extra("_ks_rw_replyer", rc)

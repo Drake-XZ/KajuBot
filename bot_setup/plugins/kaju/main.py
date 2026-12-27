@@ -13,6 +13,7 @@ import asyncio
 import datetime as dt
 import hashlib
 import os
+import re
 import time
 from dataclasses import dataclass
 
@@ -332,6 +333,9 @@ class KajuBridge(Star):
             or getattr(req, "prompt", "")
             or ""
         ).strip()
+        query = re.sub(r"<system_reminder>.*?</system_reminder>", " ", query, flags=re.S).strip()
+        query = re.sub(r"^\[发言人：[^\]]*\]\s*", "", query)
+        query = re.sub(r"\[(?:Image Attachment|Image in this message|Video|Voice|File):[^\]]*\]", " ", query).strip()
         if len(query) < 2 or query.startswith("/"):
             return
         ctx, _platform, _chat_id, _scope = self._event_scope(event)

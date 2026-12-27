@@ -30,6 +30,7 @@ from kaju_core.conversation import (  # noqa: E402
 )
 from kaju_core.heart.mind import HeartMind  # noqa: E402
 from kaju_core.voice import brain, gate, guard, meme, prompts  # noqa: E402
+from kaju_core.voice.mind import StyleMind  # noqa: E402
 from kaju.main import KajuBridge  # noqa: E402
 
 
@@ -41,6 +42,52 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
         self._env = patch.dict(os.environ, {"STUB_DATA": str(self.tmp), "KAJU_OWNER_QQ": "111111111"})
         self._env.start()
         self.addCleanup(self._env.stop)
+
+    def test_brain_inner_quotes(self):
+        other = {"中文键": ['合法"引号"', "下一项", {"键": "值"}]}
+        valid = json.dumps(other, ensure_ascii=False)
+        self.assertEqual(brain.loads_obj(valid), other)
+        for suffix in "）)】》；：…— ！,。":
+            with self.subTest(suffix=suffix):
+                raw = '{"局面":"左右写着"爱你"' + suffix + '回应",' + valid[1:]
+                expected = f"左右写着“爱你”{suffix}回应"
+                self.assertEqual(brain.loads_obj(raw), {"局面": expected, **other})
+                self.assertEqual(brain.parse(raw)["局面"], expected)
+        raw = '{"局面":"说了"OK"！写着"hello world"","背景":["结尾是"爱你""]}'
+        self.assertEqual(brain.loads_obj(raw), {"局面": "说了“OK”！写着“hello world”", "背景": ["结尾是“爱你”"]})
+        self.assertEqual(brain.parse('{"局面":"结尾是"爱你""\n}')["局面"], "结尾是“爱你”")
+
+    async def test_media_snapshot(self):
+        mind = object.__new__(StyleMind)
+        mind._rewrite_on = lambda event: True
+        mind._titles = lambda event: ("兄长大人", "")
+        mind._sec = lambda key: {}
+        hit = {"d": "2026-12-27", "t": "12:00", "u": "111111111", "x": ""}
+        mind._tz = None
+        mind.body = SimpleNamespace(find=lambda key: SimpleNamespace(diary=SimpleNamespace(recent=lambda *args: [hit])))
+        mind._ctx_end = lambda recs, event: (0, hit)
+        req = ProviderRequest()
+        req.extra_user_content_parts = [SimpleNamespace(text=t) for t in (
+            r"[Image Attachment: original path D:\private\cat.png]",
+            "<system_reminder>\n[Video: 旧视频]\n</system_reminder>",
+            "【长期记忆】\n[Voice: 旧语音]",
+            "[Image in this message: 表情包。一只白色小猫抱着爱心]",
+        )]
+        for text, expected in [("", "[图片：表情包。一只白色小猫抱着爱心]"), ("看这个", "看这个")]:
+            event = AstrMessageEvent(text=text)
+            await mind.rewrite_snapshot(event, req)
+            self.assertEqual(event.get_extra("_ks_rw_ctx")[-1], "兄长大人：" + expected)
+            self.assertIn(expected, event.get_extra("_ks_rw_replyer")[-1])
+            self.assertEqual(event.get_extra("_ks_rw_example_source")["text"], expected)
+        req.extra_user_content_parts = [SimpleNamespace(text=t) for t in (
+            "[File: 笔记.txt] 全文：不应进入摘要", "[Voice: 早安]", "[Video: " + "猫" * 200 + "]",
+        )]
+        event = AstrMessageEvent(text="  ")
+        await mind.rewrite_snapshot(event, req)
+        summary = event.get_extra("_ks_rw_example_source")["text"]
+        self.assertTrue(summary.startswith("[文件：笔记.txt] [语音：早安] [视频：猫"))
+        self.assertTrue(summary.endswith("]"))
+        self.assertEqual(len(summary), 160)
 
     def test_four_part_prompts_and_ai_talk_fix(self):
         self.assertLess(len(prompts.BRAIN_STATIC_PREFIX), 2000)
@@ -311,6 +358,23 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(req.extra_user_content_parts[0]._no_save)
             self.assertIn("【长期记忆】", req.extra_user_content_parts[0].text)
             self.assertIn("草莓奶油蛋糕", req.extra_user_content_parts[0].text)
+
+            empty = AstrMessageEvent(text="")
+            header = "[发言人：测试，QQ 111111111] "
+            media = ProviderRequest(prompt=header)
+            caption = SimpleNamespace(text="[Image in this message: 表情包。小猫]")
+            media.extra_user_content_parts.append(caption)
+            with patch.object(bridge.container.retriever, "search_memories", new=AsyncMock(return_value={})) as search:
+                await bridge.inject_memories(empty, media)
+                search.assert_not_awaited()
+                self.assertEqual(media.extra_user_content_parts, [caption])
+                media.prompt += "<system_reminder>\n旧记录\n</system_reminder> [Image Attachment: original path D:/cat.jpg]"
+                await bridge.inject_memories(empty, media)
+                search.assert_not_awaited()
+                media.prompt += " 草莓奶油蛋糕"
+                await bridge.inject_memories(empty, media)
+                search.assert_awaited_once()
+                self.assertEqual(search.await_args.args[0], "草莓奶油蛋糕")
 
             # Double-injection guard: if legacy memorix is still active, KajuBridge skips injection
             ctx.stars = [SimpleNamespace(name="astrbot_plugin_memorix", star_cls=object(), activated=True)]
