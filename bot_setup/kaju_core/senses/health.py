@@ -87,10 +87,10 @@ def classify_error(why: str) -> str:
     if msg in ("auth_disabled", "quota_or_missing"):
         return msg
     auth = ("api key is disabled", "invalid_api_key", "authentication", "unauthorized", "账号已停用", "分组已停用")
-    missing = ("model_not_found", "no available route", "insufficient_quota", "does not exist")
+    missing = ("model_not_found", "no available route", "insufficient_quota", "does not exist", "payment required")
     if re.search(r"(?<!\d)401(?!\d)", msg) or any(x in msg for x in auth):
         return "auth_disabled"
-    if re.search(r"(?<!\d)40[34](?!\d)", msg) or any(x in msg for x in missing):
+    if re.search(r"(?<!\d)40[234](?!\d)", msg) or any(x in msg for x in missing):
         return "quota_or_missing"
     return "transient"
 
@@ -102,7 +102,15 @@ def _disabled(group, key, field, now):
 
 
 def is_disabled(acc: str, now: float | None = None) -> bool:
-    return _disabled("accounts", acc, "disabled_until", now)
+    if _disabled("accounts", acc, "disabled_until", now):
+        return True
+    try:
+        from kaju_core.senses import budget
+        if budget.is_exceeded(acc, now=now):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
 
 
 def slot_disabled(slot: str, now: float | None = None) -> bool:
@@ -214,10 +222,17 @@ def why(acc: str) -> str:
 
 
 def order_keys(keys: list[dict], now: float | None = None) -> list[dict]:
-    """看图用：gemini_keys.json 的顺序（兄长排的）不动，只把正在冷却的账号挪到最后。"""
+    """看图用：gemini_keys.json 的顺序（兄长排的）不动，跳过本月预算耗尽的账号，冷却中的挪到最后。"""
     hot, cold = [], []
+    try:
+        from kaju_core.senses import budget
+    except Exception:  # noqa: BLE001
+        budget = None
     for k in keys:
-        (cold if cooled(account(k.get("base_url", ""), k.get("api_key", "")), now) else hot).append(k)
+        acc = account(k.get("base_url", ""), k.get("api_key", ""))
+        if budget is not None and budget.is_exceeded(acc, now=now):
+            continue
+        (cold if cooled(acc, now) else hot).append(k)
     return hot + cold
 
 

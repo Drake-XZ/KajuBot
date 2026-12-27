@@ -283,6 +283,8 @@ def plan(task: str, fallback: list[dict]) -> list[tuple[dict, str | None]]:
         if not k or (task in ("video", "audio") and (k.get("fmt") != "native" or k.get("no_video"))):
             continue  # 找不到那条 key（删了 / 停用）或者它收不了视频音频
         acc = health.account(k["base_url"], k["api_key"])
+        if health.is_disabled(acc):
+            continue
         cands.append({"pid": f"{task}-{i}", "account": acc, "slot": f"{acc}|{k['model']}|{task}", "big": False,
                       "quality": row.get("quality", 5), "price": row.get("price", 1), "think": "",
                       "secs": row.get("secs"), "k": k,
@@ -515,7 +517,12 @@ def _gemini_call(k: dict, b64: str, kind: str, prompt: str, timeout: float, thin
     if not text:
         raise RuntimeError(f"Gemini 没回字：{json.dumps(d, ensure_ascii=False)[:160]}")
     u = d.get("usageMetadata") or {}
-    return text, {"in": u.get("promptTokenCount"), "out": int(u.get("candidatesTokenCount") or 0) + int(u.get("thoughtsTokenCount") or 0)}
+    in_tok = int(u.get("promptTokenCount") or 0)
+    cached_tok = int(u.get("cachedContentTokenCount") or 0)
+    cand_tok = int(u.get("candidatesTokenCount") or 0)
+    think_tok = int(u.get("thoughtsTokenCount") or 0)
+    _record_budget(k, in_tok, cached_tok, cand_tok, think_tok, fallback_bytes=len(b64), fallback_out_chars=len(text))
+    return text, {"in": in_tok, "out": cand_tok + think_tok}
 
 
 def _image_bytes(path: str) -> tuple[str, bytes]:
@@ -562,6 +569,16 @@ def _gemini_look(k: dict, mime: str, data: bytes, prompt: str, timeout: float, t
     text = "".join(str(p.get("text") or "") for p in parts if not p.get("thought")).strip()
     if not text:
         raise RuntimeError(f"Gemini 没回字：{json.dumps(d, ensure_ascii=False)[:160]}")
+    u = d.get("usageMetadata") or {}
+    _record_budget(
+        k,
+        int(u.get("promptTokenCount") or 0),
+        int(u.get("cachedContentTokenCount") or 0),
+        int(u.get("candidatesTokenCount") or 0),
+        int(u.get("thoughtsTokenCount") or 0),
+        fallback_bytes=len(data),
+        fallback_out_chars=len(text),
+    )
     return text
 
 
@@ -580,6 +597,15 @@ def _openai_chat(k: dict, messages: list, timeout: float, extra: dict | None = N
     text = str(((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
     if not text:
         raise RuntimeError(f"Gemini 没回字：{json.dumps(d, ensure_ascii=False)[:160]}")
+    u = d.get("usage") or {}
+    _record_budget(
+        k,
+        int(u.get("prompt_tokens") or 0),
+        int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
+        int(u.get("completion_tokens") or 0),
+        0,
+        fallback_out_chars=len(text),
+    )
     return text
 
 
@@ -620,6 +646,39 @@ def _read_bytes(path: str) -> bytes:
 
 def _label(k: dict) -> str:
     return (k.get("name") or k.get("base_url", "").split("//")[-1]).split("（")[0].strip() + " " + str(k.get("model", ""))
+
+
+def _record_budget(
+    k: dict,
+    in_tok: int,
+    cached_tok: int,
+    out_tok: int,
+    think_tok: int,
+    *,
+    fallback_bytes: int = 0,
+    fallback_out_chars: int = 0,
+) -> None:
+    try:
+        from kaju_core.senses import budget, health
+
+        acc = health.account(k.get("base_url", ""), k.get("api_key", ""))
+        if not budget.matching_rules(acc):
+            return
+        if in_tok == 0 and out_tok == 0:
+            in_tok = max(1000, int(fallback_bytes / 1000))
+            out_tok = max(50, int(fallback_out_chars / 2.0))
+        _cost, tripped = budget.record_usage(
+            acc,
+            str(k.get("model") or ""),
+            input_tokens=in_tok,
+            cached_tokens=cached_tok,
+            output_tokens=out_tok,
+            thinking_tokens=think_tok,
+        )
+        if tripped:
+            _log().warning(f"kaju: {_label(k)} {budget.exceed_reason(acc)}")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _note(k: dict, ok: bool, secs: float, big: bool, why: str = "", task: str = "image") -> None:

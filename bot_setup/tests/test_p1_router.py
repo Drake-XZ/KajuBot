@@ -274,6 +274,87 @@ class TestP1Router(unittest.IsolatedAsyncioTestCase):
         with patch.object(probe_models, "request", lambda *a: "123"):
             self.assertFalse(probe_models.probe({})["system"]["ok"])
 
+    def test_monthly_budget_circuit_breaker(self):
+        from kaju_basics.router import skip_reason
+        from kaju_core.senses import budget
+
+        cfg_path = self.tmp_path / "api_budgets.json"
+        led_path = self.tmp_path / "budget_ledger.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "timezone": "America/Los_Angeles",
+                    "rules": [
+                        {
+                            "id": "google_pro_monthly",
+                            "enabled": True,
+                            "match_hosts": ["generativelanguage.googleapis.com"],
+                            "monthly_limit_usd": 9.50,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        old_cfg, old_led = budget._config_path_override, budget._ledger_path_override
+        budget._config_path_override = str(cfg_path)
+        budget._ledger_path_override = str(led_path)
+        budget._cfg_cache = (None, {})
+        budget._ledger_cache = (None, {})
+        try:
+            self.assertEqual(health.classify_error("HTTP Error 402: Payment Required"), "quota_or_missing")
+            g_acc = health.account("https://generativelanguage.googleapis.com", "demo-google-key")
+            b_acc = health.account("https://www.bb-api.com", "demo-bb-key")
+            dec_ts = dt.datetime(2026, 12, 27, 12, 0, tzinfo=dt.timezone.utc).timestamp()
+            jan_ts = dt.datetime(2027, 1, 2, 12, 0, tzinfo=dt.timezone.utc).timestamp()
+
+            self.assertFalse(budget.is_exceeded(g_acc, now=dec_ts))
+            self.assertFalse(health.is_disabled(g_acc, now=dec_ts))
+
+            # Spend $5.00 (500k output tokens @ $10/1M for gemini-2.5-pro) -> still under $9.50
+            cost1, tripped1 = budget.record_usage(
+                g_acc, "gemini-2.5-pro", input_tokens=0, output_tokens=500_000, now=dec_ts
+            )
+            self.assertAlmostEqual(cost1, 5.0, places=4)
+            self.assertFalse(tripped1)
+            self.assertFalse(budget.is_exceeded(g_acc, now=dec_ts))
+
+            # Spend another $4.60 via thinking + cached input -> $9.60 >= $9.50 -> TRIPS!
+            cost2, tripped2 = budget.record_usage(
+                g_acc,
+                "gemini-2.5-pro",
+                input_tokens=100_000,
+                cached_tokens=100_000,
+                output_tokens=200_000,
+                thinking_tokens=260_000,
+                now=dec_ts,
+            )
+            self.assertGreater(cost2, 4.5)
+            self.assertTrue(tripped2)
+            self.assertTrue(budget.is_exceeded(g_acc, now=dec_ts))
+            self.assertTrue(health.is_disabled(g_acc, now=dec_ts))
+            self.assertIn("预算已达上限", skip_reason(g_acc, [b_acc], set(), now=dec_ts))
+
+            # Multimodal order_keys automatically excludes exceeded Google Pro key and keeps fallback
+            ordered = health.order_keys(
+                [
+                    {"base_url": "https://generativelanguage.googleapis.com", "api_key": "demo-google-key"},
+                    {"base_url": "https://www.bb-api.com", "api_key": "demo-bb-key"},
+                ],
+                now=dec_ts,
+            )
+            self.assertEqual([k["base_url"] for k in ordered], ["https://www.bb-api.com"])
+
+            # Next month (2027-01) auto-resets to $0.00 -> Google Pro key is re-enabled!
+            self.assertFalse(budget.is_exceeded(g_acc, now=jan_ts))
+            self.assertFalse(health.is_disabled(g_acc, now=jan_ts))
+            self.assertTrue(budget.summary_lines(now=dec_ts))
+        finally:
+            budget._config_path_override = old_cfg
+            budget._ledger_path_override = old_led
+            budget._cfg_cache = (None, {})
+            budget._ledger_cache = (None, {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@ import os
 import re
 import time
 
-from kaju_core.senses import health
+from kaju_core.senses import budget, health
 from kaju_core import slots
 
 ORIG = "_kaju_router_orig"
@@ -226,8 +226,13 @@ def outage(e: BaseException) -> bool:
 
 
 def skip_reason(acc: str, later: list[str], failed_hosts: set, now: float | None = None) -> str:
-    """这家要不要跳过（返回原因，空 = 照试）。只有后面还有不冷却、网站也没刚挂的，才跳。"""
+    """这家要不要跳过（返回原因，空 = 照试）。预算耗尽立即跳过；冷却/同网站挂了在后面有健康备选时跳过。"""
+    if budget.is_exceeded(acc, now=now):
+        return budget.exceed_reason(acc, now=now) or "本月预算已达上限"
+
     def bad(a: str) -> str:
+        if budget.is_exceeded(a, now=now):
+            return "本月预算已达上限"
         left = health.cooled(a, now)
         if left > 0:
             return f"冷却中还有 {left / 60:.0f} 分钟"
@@ -520,24 +525,42 @@ class Router:
 
             @functools.wraps(orig)
             async def text_chat(self_, *args, _orig_fn=orig, **kw):
-                if slots.task_provider.get() and slots.task_provider.get() == _pid(self_):
-                    return await _orig_fn(self_, *args, **kw)
-                big, _ = _size(kw)
+                is_slot_task = bool(slots.task_provider.get() and slots.task_provider.get() == _pid(self_))
+                big, in_chars = _size(kw)
                 t0 = time.monotonic()
                 try:
                     resp = await _orig_fn(self_, *args, **kw)
                 except asyncio.CancelledError:
-                    # 外面等太久取消的（AstrBody.generate 的限时、探测的 60 秒）也算没答上来；很快就取消的多半是别的原因，不记
-                    waited = time.monotonic() - t0
-                    if waited >= CANCEL_COUNTS:
-                        router.note(self_, False, waited, big, f"等了 {waited:.0f}s 被取消")
+                    if not is_slot_task:
+                        waited = time.monotonic() - t0
+                        if waited >= CANCEL_COUNTS:
+                            router.note(self_, False, waited, big, f"等了 {waited:.0f}s 被取消")
                     raise
                 except Exception as e:  # noqa: BLE001
-                    router.note(self_, False, time.monotonic() - t0, big, health.classify_error(str(e)))
+                    if not is_slot_task:
+                        router.note(self_, False, time.monotonic() - t0, big, health.classify_error(str(e)))
                     raise
                 bad = getattr(resp, "role", "") == "err"
-                router.note(self_, not bad, time.monotonic() - t0, big,
-                            health.classify_error(getattr(resp, "completion_text", "")) if bad else "")
+                if not bad:
+                    try:
+                        cfg = getattr(self_, "provider_config", None) or {}
+                        acc = account_of(self_)
+                        out_chars = len(str(getattr(resp, "completion_text", "") or ""))
+                        cost, tripped = budget.record_llm_response(
+                            acc,
+                            str(cfg.get("model") or ""),
+                            resp,
+                            pid=_pid(self_),
+                            fallback_in_chars=in_chars,
+                            fallback_out_chars=out_chars,
+                        )
+                        if tripped:
+                            router.log(f"kaju_basics: {_pid(self_)} {budget.exceed_reason(acc, pid=_pid(self_))}")
+                    except Exception:  # noqa: BLE001
+                        pass
+                if not is_slot_task:
+                    router.note(self_, not bad, time.monotonic() - t0, big,
+                                health.classify_error(getattr(resp, "completion_text", "")) if bad else "")
                 return resp
 
             cls.text_chat = text_chat

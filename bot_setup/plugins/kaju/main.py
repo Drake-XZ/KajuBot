@@ -490,6 +490,14 @@ class KajuBridge(Star):
             f"原生表情分类: {len(self.container.memes.categories())} 类",
             f"兼容补丁: {len(self.compat_status)} 项（降级 {len(degraded)} 项）",
         ]
+        try:
+            from kaju_core.senses import budget
+
+            b_lines = budget.summary_lines()
+            if b_lines:
+                lines.append("月度预算: " + "；".join(b_lines))
+        except Exception:  # noqa: BLE001
+            pass
         yield event.plain_result("\n".join(lines))
 
     async def terminate(self):
