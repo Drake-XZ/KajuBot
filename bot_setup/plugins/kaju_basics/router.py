@@ -287,6 +287,7 @@ class Router:
         self._patch_providers()  # 后来才加载的提供方类（比如新加的原生 Gemini）也记上成绩
         m = self._model_cfg()
         table = load_table()
+        for_main_chat = ids is None
         if ids is None:
             ids = [m.get("provider_id")] + list(m.get("fallback_provider_ids") or []) + list(table)
         active = {_pid(p): p for p in self._all_chat()}
@@ -297,6 +298,8 @@ class Router:
             seen.add(pid)
             row = table.get(pid, {})
             if row.get("enabled") is False or (row.get("text_only") and not text_ok):
+                continue
+            if for_main_chat and row.get("background_only"):
                 continue
             prov = active.get(pid) if active else self._prov(pid)
             if prov is None or (getattr(prov, "provider_config", None) or {}).get("enable") is False:

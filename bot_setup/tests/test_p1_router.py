@@ -355,6 +355,27 @@ class TestP1Router(unittest.IsolatedAsyncioTestCase):
             budget._cfg_cache = (None, {})
             budget._ledger_cache = (None, {})
 
+    def test_background_only_excluded_from_main_chat(self):
+        from kaju_basics import router as rmod
+
+        p_chat = SimpleNamespace(provider_config={"id": "chat_p", "api_base": "https://a.invalid", "model": "m1"})
+        p_bg = SimpleNamespace(provider_config={"id": "bg_p", "api_base": "https://b.invalid", "model": "m2"})
+        ctx = SimpleNamespace(
+            get_all_providers=lambda: [p_chat, p_bg],
+            get_provider_by_id=lambda pid: {"chat_p": p_chat, "bg_p": p_bg}.get(pid),
+            get_config=lambda: {"agent_runner": {"config": {"model": {"provider_id": "chat_p", "fallback_provider_ids": ["bg_p"]}}}},
+        )
+        r = Router(ctx, dict, Mock())
+        fake_table = {
+            "chat_p": {"quality": 8, "price": 1, "think": "high", "secs": 5, "enabled": True},
+            "bg_p": {"quality": 9, "price": 0.2, "think": "high", "secs": 2, "enabled": True, "background_only": True},
+        }
+        with patch.object(rmod, "load_table", return_value=fake_table):
+            chat_ids = [c["pid"] for c in r.candidates(text_ok=True, ids=None)]
+            self.assertEqual(chat_ids, ["chat_p"])
+            task_ids = r.order_task(["chat_p", "bg_p"], 30.0, want="high")
+            self.assertIn("bg_p", task_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
