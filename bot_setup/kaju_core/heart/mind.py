@@ -1140,7 +1140,11 @@ class HeartMind:
 
     def _memorix(self):
         for s in self.body.stars() or []:
-            if getattr(s, "name", "") == MEMORIX and getattr(s, "star_cls", None) is not None:
+            if (
+                getattr(s, "name", "") == MEMORIX
+                and getattr(s, "star_cls", None) is not None
+                and getattr(s, "activated", True)
+            ):
                 return s.star_cls
         return None
 
