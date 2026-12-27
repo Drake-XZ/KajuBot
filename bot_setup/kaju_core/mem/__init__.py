@@ -1,5 +1,7 @@
 """Unified kaju_mem.db SQLite memory engine (WAL + FTS5 + exact float16 vectors)."""
 
+import time
+
 from .schema import (
     PRIVACY_SCOPES,
     SCHEMA_VERSION,
@@ -17,6 +19,8 @@ from .repos import (
     SearchIndexRepo,
     UnifiedMemoryStore,
 )
+
+LOADED_AT = time.time()
 
 __all__ = [
     "KnowledgeRepo",

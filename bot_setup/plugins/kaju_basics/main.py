@@ -395,10 +395,10 @@ class KajuBasics(Browsing, BiliAccount, DouyinAccount, Owner, Star):
             pass
 
     async def _ollama_loop(self) -> None:
-        """本地模型服务（记忆向量 bge-m3、看图 qwen3-vl）没开就拉起来（ollama.py）。"""
+        """本地向量与重排服务（默认 infinity-emb 7997，兼容旧 Ollama 11435）没开就拉起来。"""
         sec = self._sec("ollama")
-        host, port = str(sec.get("host") or "127.0.0.1"), int(sec.get("port", 11435))
-        script = str(sec.get("script") or r"D:\JiashuBot\local_vision\runtime.ps1")
+        host, port = str(sec.get("host") or "127.0.0.1"), int(sec.get("port", 7997))
+        script = str(sec.get("script") or r"D:\JiashuBot\local_embed\runtime.ps1")
         every = max(10.0, float(sec.get("check_seconds", 60)))
         retry_after = 0.0
         while True:
@@ -414,15 +414,18 @@ class KajuBasics(Browsing, BiliAccount, DouyinAccount, Owner, Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-1)
     async def prewarm_local(self, event: AstrMessageEvent):
-        """私聊来消息（连"正在输入"也算）或群里有人叫她：先让 Ollama 把记忆用的向量模型加载上（ollama.py）。"""
+        """旧 Ollama 模式下提前预热向量模型；infinity-emb 常驻显存，无需 /api/embed 预热。"""
         sec = self._sec("ollama")
+        host, port = str(sec.get("host") or "127.0.0.1"), int(sec.get("port", 7997))
+        script = str(sec.get("script") or r"D:\JiashuBot\local_embed\runtime.ps1")
+        if port == 7997 or ("local_embed" in script.lower() and port != 11435):
+            return
         model = str(sec.get("prewarm_embed", "bge-m3") or "")
         if not model or not sec.get("enable", True) or (event.get_group_id() and not event.is_at_or_wake_command):
             return
         if time.time() - self._prewarmed < 60:
             return
         self._prewarmed = time.time()
-        host, port = str(sec.get("host") or "127.0.0.1"), int(sec.get("port", 11435))
         asyncio.create_task(ollama.prewarm(f"http://{host}:{port}/api/embed", {"model": model, "input": []}))
 
     async def _stt_loop(self) -> None:

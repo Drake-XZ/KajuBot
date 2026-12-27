@@ -67,7 +67,7 @@ class EmbedService:
         ttl: float = 15,
         maxsize: int = 128,
     ) -> None:
-        self.backend = (backend or os.getenv("KAJU_EMBED_BACKEND") or "ollama").lower()
+        self.backend = (backend or os.getenv("KAJU_EMBED_BACKEND") or "infinity").lower()
         if self.backend not in ("ollama", "infinity") or batch_size < 1 or maxsize < 0:
             raise ValueError("invalid embedding configuration")
         infinity = self.backend == "infinity"

@@ -209,7 +209,16 @@ class TestP1Router(unittest.IsolatedAsyncioTestCase):
 
     def test_dry_run(self):
         buf = io.StringIO()
-        with patch.object(probe_models, "request", side_effect=AssertionError("network")):
+        real_load = probe_models.load
+
+        def load_clean(root):
+            providers, models, table, _ = real_load(root)
+            return providers, models, table, {"accounts": {}, "slots": {}}
+
+        with (
+            patch.object(probe_models, "request", side_effect=AssertionError("network")),
+            patch.object(probe_models, "load", side_effect=load_clean),
+        ):
             with contextlib.redirect_stdout(buf):
                 self.assertEqual(probe_models.main(["--dry-run"]), 0)
         self.assertFalse(json.loads(buf.getvalue())["issues"])

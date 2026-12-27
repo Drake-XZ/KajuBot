@@ -16,15 +16,19 @@ for _p in (SETUP, SETUP / "plugins", HERE / "stubs"):
         sys.path.insert(0, str(_p))
 
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
+from astrbot.api.provider import LLMResponse, ProviderRequest  # noqa: E402
 from astrbot.api.star import Context  # noqa: E402
+from kaju_astr import AstrBody  # noqa: E402
 from kaju_astr.compat import CompatPatch, CompatRegistry  # noqa: E402
 from kaju_basics import prefix as stable_prefix  # noqa: E402
+from kaju_core import parts  # noqa: E402
 from kaju_core.conversation import (  # noqa: E402
     ConversationOrchestrator,
     ConversationPlan,
     DirectReplyPolicy,
     TurnContext,
 )
+from kaju_core.heart.mind import HeartMind  # noqa: E402
 from kaju_core.voice import brain, gate, guard, meme, prompts  # noqa: E402
 from kaju.main import KajuBridge  # noqa: E402
 
@@ -240,14 +244,104 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
                 "memory_db_path": str(self.tmp / "bridge_mem.db"),
                 "ledger_path": str(self.tmp / "bridge_jobs.json"),
                 "meme_dir": str(self.tmp / "empty_memes"),
+                "enable_background_extract": False,
             },
         )
         try:
-            ev = AstrMessageEvent(sender="111", text="/佳树健康", admin=True)
+            ev = AstrMessageEvent(sender="111111111", text="/佳树健康", admin=True)
             out = [x async for x in bridge.cmd_health(ev)]
             self.assertIn("kaju_mem.db: OK", str(out[0]))
+            self.assertIn("旧版 memorix: 已退役", str(out[0]))
         finally:
             await bridge.terminate()
+
+    async def test_kaju_bridge_live_memory_tools_isolation_and_heart_ingest(self):
+        ctx = Context()
+        db_path = self.tmp / "live_cutover.db"
+        bridge = KajuBridge(
+            ctx,
+            {
+                "memory_db_path": str(db_path),
+                "ledger_path": str(self.tmp / "cutover_jobs.json"),
+                "meme_dir": str(self.tmp / "empty_memes"),
+                "enable_background_extract": False,
+            },
+        )
+        # Keep retrieval/ingest offline and deterministic without real HTTP calls
+        bridge.container.retriever.embed = None
+        try:
+            owner_ev = AstrMessageEvent(sender="111111111", text="兄长大人最喜欢草莓奶油蛋糕")
+            other_ev = AstrMessageEvent(sender="222222222", text="草莓奶油蛋糕")
+            group_ev = AstrMessageEvent(sender="111111111", group="90001", text="草莓奶油蛋糕")
+
+            # 1. ingest_text writes strictly to caller's scope & enforces subjective isolation
+            rec = await bridge.ingest_text(owner_ev, "兄长大人最喜欢草莓奶油蛋糕", kind="person_fact", importance=3)
+            self.assertIn("private_owner", rec)
+            self.assertIn("person_fact", rec)
+
+            subj_rec = await bridge.ingest_text(owner_ev, "【佳树心里】今天很开心", kind="person_fact")
+            self.assertIn("inner_voice", subj_rec)
+
+            # 2. search_memory returns hit to owner private chat, NEVER leaks to group or other private chat!
+            hit_owner = await bridge.search_memory(owner_ev, "草莓奶油蛋糕")
+            self.assertIn("草莓奶油蛋糕", hit_owner)
+            self.assertEqual(await bridge.search_memory(group_ev, "草莓奶油蛋糕"), "未找到与该查询相关的长期记忆。")
+            self.assertEqual(await bridge.search_memory(other_ev, "草莓奶油蛋糕"), "未找到与该查询相关的长期记忆。")
+
+            # 3. on_llm_request injects temp <system_reminder> block, preserving static system_prompt!
+            req = ProviderRequest(system_prompt="STATIC_SYSTEM", prompt="草莓奶油蛋糕")
+            await bridge.inject_memories(owner_ev, req)
+            self.assertEqual(req.system_prompt, "STATIC_SYSTEM")
+            self.assertEqual(len(req.extra_user_content_parts), 1)
+            self.assertTrue(req.extra_user_content_parts[0]._no_save)
+            self.assertIn("【长期记忆】", req.extra_user_content_parts[0].text)
+            self.assertIn("草莓奶油蛋糕", req.extra_user_content_parts[0].text)
+
+            # Double-injection guard: if legacy memorix is still active, KajuBridge skips injection
+            ctx.stars = [SimpleNamespace(name="astrbot_plugin_memorix", star_cls=object(), activated=True)]
+            req_skip = ProviderRequest(system_prompt="STATIC_SYSTEM", prompt="草莓奶油蛋糕")
+            await bridge.inject_memories(owner_ev, req_skip)
+            self.assertEqual(req_skip.extra_user_content_parts, [])
+            ctx.stars = []
+
+            # 4. Raw capture + watermark seeding on migrated DB
+            await bridge.capture_incoming(owner_ev)
+            await bridge.capture_reply(owner_ev, LLMResponse("记好啦兄长大人"))
+            self.assertEqual(bridge.container.memory_store.raw.count(), 2)
+            bridge._seed_extract_watermark()
+            self.assertEqual(bridge.container.memory_store.ops.get_watermark("batch_extract")[0], 2)
+
+            # 5. HeartMind routes inner_voice directly to KajuBridge without legacy memorix!
+            heart = HeartMind(AstrBody(ctx, SimpleNamespace(info=lambda *a: None, warning=lambda *a: None, debug=lambda *a: None)), {"inner": {"store_memorix": True}})
+            try:
+                self.assertTrue(heart._memorix_ready())
+                entry = {
+                    "t": 1700000100.0,
+                    "t0": 1700000000.0,
+                    "t1": 1700000090.0,
+                    "chat": "p111111111",
+                    "group": "",
+                    "n": 2,
+                    "text": "【佳树心里】刚才兄长大人夸了我，心里暖暖的",
+                    "emos": ["开心"],
+                }
+                status, mid, reason = await heart._ingest_detail(entry)
+                self.assertEqual(status, "stored")
+                self.assertTrue(mid.startswith("inner_"))
+                self.assertEqual(reason, "")
+                # Idempotent retry returns duplicate instead of duplicating row
+                status2, mid2, _ = await heart._ingest_detail(entry)
+                self.assertEqual(status2, "duplicate")
+                self.assertEqual(mid2, mid)
+                # Verify stored as subjective inner_voice searchable in owner private chat only
+                inner_hit = await bridge.search_memory(owner_ev, "暖暖的")
+                self.assertIn("心里话", inner_hit)
+                self.assertEqual(await bridge.search_memory(group_ev, "暖暖的"), "未找到与该查询相关的长期记忆。")
+            finally:
+                await heart.terminate()
+        finally:
+            await bridge.terminate()
+            self.assertIsNone(parts.get("kaju_bridge"))
 
 
 if __name__ == "__main__":

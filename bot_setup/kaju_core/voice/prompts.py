@@ -64,7 +64,7 @@ _PERSONA_TAIL_PATTERNS: tuple[re.Pattern, ...] = (
 _AI_RAW_WORDS = re.compile(
     r"(?i)(?<![a-z])(ai|bot|gpt|claude|deepseek|llm)(?![a-z])|人工智能|机器人|大模型|提示词|训练数据"
 )
-_SYSTEM_NOISE_LINE = re.compile(r"【Memorix|\[paragraph|\[relation|<system_reminder>|【你的记忆")
+_SYSTEM_NOISE_LINE = re.compile(r"【Memorix|\[paragraph|\[relation|<system_reminder>|【你的记忆|【长期记忆")
 
 # Core tools kept by default; optional tools pruned when not relevant to the current scene
 _BASE_ALWAYS_TOOLS = (

@@ -20,7 +20,7 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 SETUP = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(SETUP), str(SETUP / "tests" / "stubs"), str(SETUP / "plugins")]
-from kaju_core import env
+from kaju_core import env  # noqa: E402
 
 CORE = str(env.astrbot_core_dir())
 PD = os.path.join(CORE, "data", "plugin_data")

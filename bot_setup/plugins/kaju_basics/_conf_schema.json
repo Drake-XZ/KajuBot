@@ -632,7 +632,7 @@
   },
   "ollama": {
     "type": "object",
-    "description": "本地模型服务一直开着：记忆的向量模型 bge-m3 和看图的 qwen3-vl 都跑在便携 Ollama 上（不用硅基流动）。没开就自动拉起",
+    "description": "本地向量与重排服务一直开着（默认 infinity-emb 7997：BAAI/bge-m3 + BAAI/bge-reranker-v2-m3，没开就自动拉起）",
     "items": {
       "enable": {
         "type": "bool",
@@ -646,13 +646,13 @@
       },
       "port": {
         "type": "int",
-        "description": "端口",
-        "default": 11435
+        "description": "端口（infinity-emb 默认 7997，旧 Ollama 为 11435）",
+        "default": 7997
       },
       "script": {
         "type": "string",
         "description": "启动脚本（runtime.ps1 -Action Start，可以重复执行）",
-        "default": "D:\\JiashuBot\\local_vision\\runtime.ps1"
+        "default": "D:\\JiashuBot\\local_embed\\runtime.ps1"
       },
       "check_seconds": {
         "type": "float",
@@ -661,8 +661,8 @@
       },
       "prewarm_embed": {
         "type": "string",
-        "description": "私聊来消息或群里有人叫她时，先把这个向量模型加载上（闲置 10 分钟会卸载，冷启动约 2 秒；留空 = 不预热）",
-        "default": "bge-m3"
+        "description": "仅旧 Ollama 模式预热用（infinity-emb 常驻显存，留空即可）",
+        "default": ""
       }
     }
   },

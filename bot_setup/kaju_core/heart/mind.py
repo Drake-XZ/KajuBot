@@ -1361,7 +1361,13 @@ class HeartMind:
             entry["ingest_status"] = "disabled"
         return entry
 
+    def _kaju_bridge(self):
+        bridge = parts.get("kaju_bridge") or parts.find("store_inner_voice")
+        return bridge if bridge is not None and hasattr(bridge, "store_inner_voice") else None
+
     def _memorix_ready(self) -> bool:
+        if self._kaju_bridge() is not None:
+            return True
         mx = self._memorix()
         return getattr(mx, "ingest_service", None) is not None if mx is not None else False
 
@@ -1400,11 +1406,18 @@ class HeartMind:
                 entry["next_retry_at"] = now + delay
 
     async def _ingest_detail(self, e: dict) -> tuple[str, str, str]:
-        """存进 memorix，明确区分 stored / filtered / duplicate / transient_error。"""
+        """存进统一记忆库 kaju_mem.db（或兜底旧 memorix），明确区分 stored / filtered / duplicate / transient_error。"""
+        bridge = self._kaju_bridge()
+        if bridge is not None:
+            try:
+                return await bridge.store_inner_voice(e)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(f"kaju_heart: 心里话存进 kaju_mem 失败: {exc}")
+                return ("transient_error", "", f"{type(exc).__name__}: {exc}"[:200])
         mx = self._memorix()
         svc = getattr(mx, "ingest_service", None) if mx is not None else None
         if svc is None:
-            self.log.info("kaju_heart: memorix 没加载，心里话先留在这里，下次再存")
+            self.log.info("kaju_heart: 统一记忆桥接与 memorix 均未加载，心里话先留在这里，下次再存")
             return ("transient_error", "", "memorix_unavailable")
         group = e.get("group", "")
         session = e.get("session") or group or e["chat"][1:]

@@ -153,13 +153,9 @@ class StyleMind:
         return (dt.datetime.now(self._tz) - dt.timedelta(hours=12)).strftime("%Y-%m-%d")
 
     def _bedtime_note(self, event: Turn) -> str:
-        cfg = self._sec("bedtime")
         uid = str(event.get_sender_id() or "")
-        gid = str(event.get_group_id() or "")
         rec = self._bed["users"].get(uid)
         nagged = int(rec.get("count", 0)) if rec and rec.get("night") == self._night_key() else 0
-        group_gap = float(cfg.get("group_gap_minutes", 30)) * 60
-        group_recent = gid and time.time() - float(self._bed["groups"].get(gid, 0)) < group_gap
 
         if USER_SLEEPY.search(event.message_str or ""):
             return (

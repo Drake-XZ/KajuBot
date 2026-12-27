@@ -26,7 +26,7 @@ function Get-BotState {
 # 参数别叫 $port：PowerShell 变量不分大小写，会把面板的 $Port（6185）盖掉
 function Wait-Port([int]$which, [int]$seconds, [bool]$up = $true) {
     if ($which -eq 6185) { return $script:F.AstrUp }
-    if ($which -eq 11435) { return $script:F.ModelUp }
+    if ($which -eq $ModelPort) { return $script:F.ModelUp }
     if ($which -eq 5099) { return $script:F.LumaUp }
     return $false
 }

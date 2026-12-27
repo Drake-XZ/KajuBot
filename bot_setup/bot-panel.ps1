@@ -42,7 +42,7 @@ Add-Type -AssemblyName System.Net.Http
 # ---------- 机器人开关：AstrBot + SnowLuma + 小号 QQ 全部由控制台管，不再跟着大号 QQ 走 ----------
 $Port      = 6185          # AstrBot 管理面板
 $WsPort    = 6199          # AstrBot 收 QQ 消息的端口（SnowLuma 反向 WebSocket 连进来；cmd_config 里的 ws_reverse_port）
-$ModelPort = 11435         # 便携 Ollama（local_vision\runtime.ps1 管）：记忆向量 bge-m3（11-22 起本地写手删了）
+$ModelPort = 7997          # 本地向量与重排服务（local_embed\runtime.ps1 管）：infinity-emb (bge-m3 + bge-reranker-v2-m3)
 $LumaPort  = 5099          # SnowLuma WebUI
 $ObPort    = 3000          # SnowLuma 给小号开的 OneBot HTTP（小号登录后才会开）
 $BotUin    = '555555555'
@@ -79,7 +79,7 @@ function Resolve-AstrBotInstance {
 $AstrInstance = Resolve-AstrBotInstance
 $env:ASTRBOT_INSTANCE_DIR = $AstrInstance
 $AstrVbs   = Join-Path $AstrInstance 'core\start-hidden.vbs'
-$VisionScript = 'D:\JiashuBot\local_vision\runtime.ps1'
+$VisionScript = 'D:\JiashuBot\local_embed\runtime.ps1'
 $LogFile   = 'D:\JiashuBot\QQ-Bot\toggle.log'
 $SkipFile  = Join-Path $BotDir '.skip-version'    # 升级后挂不上 SnowLuma 的版本记在这里，以后不再自动升到它
 $FeedUrl   = 'https://cdn-go.cn/qq-web/im.qq.com_new/latest/rainbow/windowsConfig.js'
@@ -409,7 +409,7 @@ function Start-Bot {
     # 1. 本地模型（记忆向量、看图后备）
     if (-not $s.Model -and (Test-Path -LiteralPath $VisionScript)) {
         Set-Phase 'starting' '启动本地模型…'
-        try { & $VisionScript -Action Start | Out-Null; Write-Log 'local model service (Ollama 11435) started' }
+        try { & $VisionScript -Action Start | Out-Null; Write-Log 'local embed service (infinity-emb 7997) started' }
         catch { Write-Log "local model start failed: $($_.Exception.Message)" }
     }
 
@@ -436,7 +436,7 @@ function Start-Bot {
         $astrOk = Wait-Port $Port 60
     }
     $modelOk = Wait-Port $ModelPort 30
-    if (-not $modelOk) { Write-Log 'local model port 11435 not open' }
+    if (-not $modelOk) { Write-Log "local embed port $ModelPort not open" }
     if (-not $astrOk) {
         Write-Log 'start finished: ok=False code=astrfail'
         return [pscustomobject]@{ Kind = 'start'; Ok = $false; Code = 'astrfail'; QqCode = ''; Model = $modelOk; Update = $upd; Uin = $BotUin }
@@ -579,7 +579,7 @@ function Get-ResultText($r) {
             $t = '没停干净'; $d = "还在运行：$($left -join '、')。再点一次「全部关掉」，或看开关日志。"; $tone = 'red'
         }
     } else {
-        $noModel = if ($r.Ok -and -not $r.Model) { ' 不过记忆模型（Ollama 11435）没开，她能说话但想不起以前的事；看看 local_vision\runtime.ps1 -Action Status。' } else { '' }
+        $noModel = if ($r.Ok -and -not $r.Model) { ' 不过记忆模型（infinity-emb 7997）没开，她能说话但想不起以前的事；看看 local_embed\runtime.ps1 -Action Status。' } else { '' }
         switch ($r.Code) {
             'already'  { $t = '她已经在线了'; $d = '她本人和 QQ 都在跑。'; $tone = 'green' }
             'online'   { $t = '上线了'; $d = 'QQ 群聊 / 私聊、B站和抖音私信都能回。'; $tone = 'green' }
@@ -1803,7 +1803,7 @@ $bSub.AutoEllipsis = $true
 $rKeys = @('她本人', '记忆模型', 'QQ 小号')
 $rTips = @(
     "AstrBot（127.0.0.1:$Port）：她本人，开着她才会说话",
-    "本地 Ollama（127.0.0.1:$ModelPort）：记忆向量 bge-m3；没开她想不起以前的事",
+    "本地向量服务（infinity-emb 127.0.0.1:$ModelPort）：bge-m3 + bge-reranker-v2-m3；没开她想不起以前的事",
     "小号 $BotUin 经 SnowLuma 连进来；没连上不影响 B站 / 抖音私信，掉线看门狗每 3 分钟自动重连"
 )
 $chips = @()
