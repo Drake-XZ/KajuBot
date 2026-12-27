@@ -84,6 +84,51 @@ $settings = @{
     TOKENIZERS_PARALLELISM = 'false'
     INFINITY_ANONYMOUS_USAGE_STATS = '0'
 }
+function Test-CachedWeights($repo) {
+    try {
+        $rev = (Get-Content -LiteralPath (Join-Path $repo 'refs/main') -Raw -ErrorAction Stop).Trim()
+        if ($rev -notmatch '^[0-9a-f]{40}$') { return $false }
+        $snapshot = Join-Path $repo "snapshots/$rev"
+        if (-not (Test-Path -LiteralPath (Join-Path $snapshot 'config.json') -PathType Leaf)) { return $false }
+        foreach ($name in 'model.safetensors', 'pytorch_model.bin') {
+            $path = Join-Path $snapshot $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            $file = [IO.File]::OpenRead($path)
+            try {
+                # Both BAAI models have single-file weights over 2 GiB.
+                if ($file.Length -lt 2GB) { continue }
+                $reader = [IO.BinaryReader]::new($file)
+                if ($name -eq 'pytorch_model.bin') {
+                    if ($reader.ReadUInt32() -eq 0x04034b50) {
+                        [void]$file.Seek(-22, 'End')
+                        if ($reader.ReadUInt32() -eq 0x06054b50) { return $true }
+                    }
+                } else {
+                    $size = $reader.ReadInt64()
+                    if ($size -le 0 -or $size -gt 16MB) { continue }
+                    $header = [Text.Encoding]::UTF8.GetString($reader.ReadBytes($size)) | ConvertFrom-Json -ErrorAction Stop
+                    $end = 0L
+                    foreach ($tensor in $header.PSObject.Properties) {
+                        if ($tensor.Name -ne '__metadata__') {
+                            $end = [Math]::Max($end, [long]$tensor.Value.data_offsets[1])
+                        }
+                    }
+                    if ($file.Position + $end -eq $file.Length) { return $true }
+                }
+            } finally { $file.Dispose() }
+        }
+    } catch { return $false }
+    return $false
+}
+
+if ($env:KAJU_HF_ONLINE -eq '1') {
+    $settings['HF_HUB_OFFLINE'] = '0'
+    $settings['TRANSFORMERS_OFFLINE'] = '0'
+} elseif ((Test-CachedWeights (Join-Path $hfHome 'st/models--BAAI--bge-m3')) -and
+          (Test-CachedWeights (Join-Path $hfHome 'hub/models--BAAI--bge-reranker-v2-m3'))) {
+    $settings['HF_HUB_OFFLINE'] = '1'
+    $settings['TRANSFORMERS_OFFLINE'] = '1'
+}
 if (-not $env:HF_ENDPOINT) {
     $settings['HF_ENDPOINT'] = 'https://hf-mirror.com'
 }
