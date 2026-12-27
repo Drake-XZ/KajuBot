@@ -1774,13 +1774,13 @@ class KajuBasics(Browsing, BiliAccount, DouyinAccount, Owner, Star):
 
     @filter.on_decorating_result(priority=-100000)  # 晚于表情包插件
     async def strip_leftover_tags(self, event: AstrMessageEvent):
-        """表情包插件没认出来的 &&标签&& 不要原样发出去。"""
+        """表情包插件没认出来的 &&标签&& / [sticker:...] 不要原样发出去。"""
         chain = getattr(event.get_result(), "chain", None)
         if not chain:
             return
         changed = False
         for comp in chain:
-            if isinstance(comp, Plain) and comp.text and "&&" in comp.text:
+            if isinstance(comp, Plain) and comp.text:
                 new = strip_meme_tags(comp.text)
                 changed = changed or new != comp.text
                 comp.text = new

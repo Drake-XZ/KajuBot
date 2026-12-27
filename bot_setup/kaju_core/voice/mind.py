@@ -292,12 +292,12 @@ class StyleMind:
         try:
             rcfg = self._sec("rewrite")
             sp = req.system_prompt or ""
-            separate = str(rcfg.get("emoji", "brain")) == "separate"
+            separate = str(rcfg.get("emoji", "brain")) in ("separate", "replyer")
             meme_cats = None
-            if separate:  # 表情包单独挑（emoji.py）：那一大段说明不给大脑，留给回复写好以后挑表情包的那一格
+            if separate:  # 表情包单独挑（separate/replyer）：那一大段说明不给大脑，只告诉大脑可用分类与 JSON 点名
                 sp, block = emoji.cut_block(sp)
                 event.set_extra("_ks_meme_block", block or None)
-                meme_cats = emoji.categories(block) or None  # 只告诉大脑她能发、怎么点名（11-19）
+                meme_cats = emoji.categories(block) or self._meme_lib().categories() or None
             event.set_extra("_ks_how", brain.how_came(sp))  # 被叫 / 插话 / 接着聊：回复器也要知道（11-18 晚）
             self._fix_ctx_clock(req)  # 群聊上下文的时间是本机时钟，改成北京时间（11-18 晚，本机快 3 小时）
             sp = brain.adapt_group_notes(sp)  # 插话 / 接着聊的长说明换成一行“这一轮怎么来的”（11-18）
@@ -890,19 +890,21 @@ class StyleMind:
         mode = str(cfg.get("emoji", "brain"))
         if mode == "replyer":
             cleaned, inline_cat = voice_meme.extract_meme_intent(text)
+            # 原生路径接管配图时清空旧 meme_manager 通道，避免同一轮连发两张表情包
+            event.set_extra("found_emotions", [])
+            event.set_extra("meme_manager_legacy_probability_hit", False)
             want = str((plan or {}).get("表情包") or "").strip() or inline_cat
             if want:
                 lib = self._meme_lib()
                 chat_id = f"g{event.get_group_id()}" if event.get_group_id() else f"p{event.get_sender_id()}"
-                force = bool((plan or {}).get("表情包"))
+                force = bool((plan or {}).get("表情包") or inline_cat)
                 img = lib.pick_image(want, chat_id, force=force)
                 if img is not None:
                     canon = lib.resolve_category(want)
                     event.set_extra("_ks_meme_file", str(img))
-                    event.set_extra("found_emotions", [canon])
-                    event.set_extra("meme_manager_legacy_probability_hit", True)
                     event.set_extra("_ks_meme_label", canon)
                     self._rec.note("emoji", {"model": "replyer_native", "secs": 0, "pick": canon, "file": img.name})
+                    self.log.info(f"kaju_style: 表情包挑了 {canon}（replyer_native，{img.name}）")
             return cleaned
         block = event.get_extra("_ks_meme_block")
         if mode != "separate" or not block:

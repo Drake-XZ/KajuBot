@@ -11,15 +11,17 @@
 
 import re
 
-MEME_TAG = re.compile(r"&&[^&\n]{1,60}&&")
+MEME_TAG = re.compile(
+    r"(?i)(?:&&[^&\n]{1,60}&&|\[(?:sticker|meme|emoji|表情包)\s*[：:]\s*[^\]]{1,40}\]|\[表情\s*[：:]\s*[a-zA-Z0-9_\-]{1,30}\s*\])"
+)
 # 按小句比较：同一段话重说时标点常常变（"，"变"！"、"——"变"，"），小句本身不变
 _UNIT_SPLIT = re.compile(r"[\s。！？!?，,、;；:：~～…\.·\-—]+")
 _NOISE = re.compile(r"[\"“”'‘’（）()「」『』]+")
 
 
 def strip_meme_tags(text: str) -> str:
-    """Remove leftover &&tag&& markers and the blank lines they leave behind."""
-    if "&&" not in (text or ""):
+    """Remove leftover &&tag&& / [sticker:...] / [表情:key] markers and the blank lines they leave behind."""
+    if not text or not MEME_TAG.search(text):
         return text
     out = MEME_TAG.sub("", text)
     return "\n".join(line for line in out.split("\n") if line.strip()) if out.strip() else ""

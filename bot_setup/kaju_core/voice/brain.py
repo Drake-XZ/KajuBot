@@ -190,6 +190,8 @@ def reference(p: dict) -> str:
         lines.append("她知道的背景：" + "；".join(p["背景"]))
     if p.get("@"):
         lines.append("这条开头 @ 了：" + "、".join(p["@"]) + "（话可以是对他说的）")
+    if p.get("表情包"):
+        lines.append(f"这条会自动附带「{p['表情包']}」类表情包图片（正文里不需要写出分类名或任何表情标签）")
     return "\n".join(lines)
 
 

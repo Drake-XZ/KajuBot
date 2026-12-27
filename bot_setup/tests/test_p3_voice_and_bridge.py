@@ -181,6 +181,21 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "太棒啦！")
         self.assertEqual(cat, "joy")
 
+        # Also catch model-invented [sticker:...] / [meme:...] / [emoji:...] tags without leaving blank lines
+        t_st, c_st = meme.extract_meme_intent("好呀兄长大人，佳树这就发\n[sticker:affection]\n这次佳树有好好看分类标签呢")
+        self.assertEqual(t_st, "好呀兄长大人，佳树这就发\n这次佳树有好好看分类标签呢")
+        self.assertEqual(c_st, "affection")
+
+        from kaju_basics.outgoing import strip_meme_tags
+        from kaju_core.voice import replyer as voice_replyer
+
+        self.assertEqual(
+            strip_meme_tags("好呀兄长大人\n[sticker:affection]\n这就发"),
+            "好呀兄长大人\n这就发",
+        )
+        self.assertIn("系统会自动附带", voice_replyer.plan_text({"局面": "要图", "要表达的": ["答应"], "表情包": "affection"}))
+        self.assertIn("自动附带", brain.reference({"局面": "要图", "要表达的": ["答应"], "表情包": "affection"}))
+
         lib = meme.MemeLibrary(mdir, cooldown_seconds=60.0, default_prob=1.0)
         self.assertEqual(lib.resolve_category("joy"), "happy")
         img = lib.pick_image("joy", "g100", now=1000.0)

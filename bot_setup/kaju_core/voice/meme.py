@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
-_INLINE_TAG = re.compile(r"(?:\[表情[：:]\s*([^\]]{1,30})\s*\]|&&([^&\n]{1,30})&&)")
+_INLINE_TAG = re.compile(
+    r"(?i)(?:\[(?:表情包?|sticker|meme|emoji)\s*[：:]\s*([^\]]{1,30})\s*\]|&&([^&\n]{1,30})&&)"
+)
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -29,7 +31,7 @@ def _read_json(path: Path, default: Any) -> Any:
 
 
 def extract_meme_intent(text: str) -> tuple[str, str]:
-    """Strip inline emotion tags ([表情:key] or &&key&&) and return (clean_text, category_key)."""
+    """Strip inline emotion tags ([表情:key], [sticker:key], &&key&&, etc.) and return (clean_text, category_key)."""
     found = ""
 
     def _capture(m: re.Match) -> str:
@@ -38,13 +40,18 @@ def extract_meme_intent(text: str) -> tuple[str, str]:
             found = (m.group(1) or m.group(2) or "").strip()
         return ""
 
-    cleaned = _INLINE_TAG.sub(_capture, text or "")
-    lines = [ln.rstrip() for ln in cleaned.splitlines()]
-    while lines and not lines[-1].strip():
-        lines.pop()
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    return "\n".join(lines).strip(), found
+    out_lines: list[str] = []
+    for raw_line in (text or "").splitlines():
+        had_tag = bool(_INLINE_TAG.search(raw_line))
+        cleaned_line = _INLINE_TAG.sub(_capture, raw_line).rstrip()
+        if had_tag and not cleaned_line.strip():
+            continue
+        out_lines.append(cleaned_line)
+    while out_lines and not out_lines[-1].strip():
+        out_lines.pop()
+    while out_lines and not out_lines[0].strip():
+        out_lines.pop(0)
+    return "\n".join(out_lines).strip(), found
 
 
 class MemeLibrary:
