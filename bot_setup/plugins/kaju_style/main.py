@@ -112,10 +112,10 @@ class KajuStyle(StyleMind, Star):
         if meme_file:
             result = event.get_result()
             if result and getattr(result, "chain", None) is not None:
-                event.set_extra("_ks_meme_file", None)
                 from_fs = getattr(Comp.Image, "fromFileSystem", None)
                 if callable(from_fs):
                     result.chain.append(from_fs(str(meme_file)))
+                    event.set_extra("_ks_meme_file", None)
 
     @filter.on_agent_done()
     async def restyle_history(self, event: AstrMessageEvent, run_context, response: LLMResponse):

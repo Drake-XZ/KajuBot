@@ -480,10 +480,12 @@ class Diary:
             pass
         self._append_log({"c": chat, "u": "self", "n": "佳树", "x": text,
                           "turn_id": str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")})
-        try:  # 她这句跟着发的表情包（meme_manager 在文字后面补发）：别人的表情会记，她自己的也记上（11-20）
+        try:  # 原生配图只留下分类；旧通道还要检查是否命中概率。
             picked = event.get_extra("found_emotions") or []
-            if picked and event.get_extra("meme_manager_legacy_probability_hit") is not False:
-                what = str(event.get_extra("_ks_meme_label") or picked[0]).strip()
+            if event.get_extra("_ks_meme_file") or (picked and event.get_extra("meme_manager_legacy_probability_hit") is False):
+                return
+            what = str(event.get_extra("_ks_meme_label") or (picked[0] if picked else "")).strip()
+            if what:
                 self._append_log({"c": chat, "u": "self", "n": "佳树", "x": f"[表情包：{what}]"})
         except Exception:  # noqa: BLE001
             pass

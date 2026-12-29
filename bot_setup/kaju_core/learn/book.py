@@ -13,6 +13,7 @@ import re
 from copy import deepcopy
 
 from . import guard as G, history as H
+from ..mem.search import normalize_key
 
 KINDS = ("作品", "角色", "人物", "梗", "游戏", "歌曲", "知识", "做法", "地方", "东西", "其他")
 LEVELS = ("听说过", "知道一些", "挺熟", "很懂")
@@ -90,22 +91,27 @@ def carries(card: dict, reply: str, said: str, need: int = 3) -> bool:
     return any(len(_grams(t) & fresh) >= need for t in texts if t)
 
 
-def mentioned(card: dict, text: str) -> str:
+def mentioned(card: dict, text: str, *, partial: bool = False) -> str:
     """这段话里提到了这样东西的哪个叫法（没提到返回 ""）。英文名要整词、至少 3 个字母；中文名至少 2 个字。"""
     if not text:
         return ""
-    low = text.lower()
+    low = G.identity_key(text)
     for name in sorted(names_of(card), key=len, reverse=True):
         n = clean(name, 40)
         if not n:
             continue
-        if _ascii(n):
+        key = G.identity_key(n)
+        if _ascii(key):
             if len(n) < 3:
                 continue
-            if re.search(r"(?<![a-z0-9])" + re.escape(n.lower()) + r"(?![a-z0-9])", low):
+            if re.search(r"(?<![a-z0-9])" + re.escape(key) + r"(?![a-z0-9])", low):
                 return n
-        elif len(n) >= 2 and n.lower() in low:
-            return n
+        elif len(key) >= 2:
+            if key in low:
+                return n
+            target, cue = normalize_key(n), normalize_key(text)
+            if len(target) >= 4 and (target in cue or (partial and len(cue) >= 3 and cue in target)):
+                return n
     return ""
 
 
@@ -127,7 +133,7 @@ def word_hit(card: dict, grams: set[str]) -> str:
     """对方话里的三字片段出现在这条的名字、别名、说明里（"小傻龙是谁呀" → 说明里写着"小傻龙玩偶"的陈千语）。"""
     if not grams:
         return ""
-    blob = " ".join([*names_of(card), card.get("what", "")])
+    blob = " ".join([*names_of(card), card.get("what", ""), *(f["x"] for f in card.get("facts", []) if f.get("x"))])
     return next((g for g in sorted(grams) if g in blob), "")
 
 
@@ -141,6 +147,48 @@ def new_book() -> dict:
 
 def live(book: dict) -> list[dict]:
     return [c for c in book["cards"].values() if not c.get("removed")]
+
+
+def _origin(card: dict) -> str:
+    """Retain the visibility boundary even after older sources roll off."""
+    if "origin" in card:
+        return card["origin"]
+    srcs = card.get("srcs", [])
+    if len(srcs) >= MAX_SRCS and srcs[0].get("t", 0) > card.get("t0", 0):
+        return "*"
+    chats = {s["chat"] for s in srcs if s.get("chat") and s.get("how") != "上网查到的"}
+    return "*" if len(chats) > 1 else next(iter(chats), "")
+
+
+def _combine_origin(card: dict, other: str) -> None:
+    origin = _origin(card)
+    card["origin"] = "*" if origin and other and origin != other else origin or other
+
+
+def for_chat(book: dict, chat: str, blocked: set[str]) -> dict:
+    """Read-only view. An entry learned only from web results contains no chat attribution."""
+    cards = {}
+    for c in live(book):
+        if c["id"] in blocked or _origin(c) not in ("", chat):
+            continue
+        srcs = c.get("srcs", [])
+        if srcs and all(s.get("how") == "上网查到的" for s in srcs):
+            c = {**c, "srcs": [], "links": []}
+        elif any(s.get("chat") and s["chat"] != chat for s in srcs):
+            c = {**c, "srcs": [s for s in srcs if not s.get("chat") or s["chat"] == chat]}
+        cards[c["id"]] = c
+    for cid, c in cards.items():
+        if c.get("links"):
+            cards[cid] = {**c, "links": [ln for ln in c["links"] if ln.get("to") in cards]}
+    return {"cards": cards, "wonders": [w for w in book.get("wonders", []) if w.get("about") in cards]}
+
+
+def from_knowledge(row: dict) -> dict:
+    """Project a SQLite result into the existing renderer without persisting a second copy."""
+    return dict(id=row["id"], name=row["name"], aliases=row["aliases"], kind=row["kind"], what=row["what"],
+                facts=[{"x": x} for x in row["facts"]], doubts=[{"x": x} for x in row["unsure"]],
+                view=row["opinion"], used=row["uses"], last_used=row["last_used"],
+                t0=row["created_at"], t1=row["last_seen"], vec_score=row.get("vec_score"))
 
 
 def build_name_index(book) -> dict[str, set[str]]:
@@ -373,6 +421,7 @@ def touch(card: dict, src: dict, now: float, day: str) -> None:
     last = card["srcs"][-1] if card["srcs"] else None
     if not (last and last.get("how") == src.get("how") and last.get("chat") == src.get("chat")
             and now - float(last.get("t", 0)) < 3600):
+        _combine_origin(card, _origin({"srcs": [src]}))
         card["srcs"].append({k: src.get(k, "") for k in ("how", "who", "chat", "title")} | {"t": now})
         card["srcs"] = card["srcs"][-MAX_SRCS:]
     if day and day not in card["days"]:
@@ -622,6 +671,7 @@ def plan_merge(book, keep_id, drop_id, *, now, ids=None, ctx=None, policy=None):
     for f in drop["facts"]:
         add_fact(keep, f["x"], f, float(f.get("t", now)), f.get("sure", True))
     keep["doubts"] = (keep["doubts"] + drop["doubts"])[-MAX_DOUBTS:]
+    _combine_origin(keep, _origin(drop))
     keep["srcs"] = sorted(keep["srcs"] + drop["srcs"], key=lambda s: s.get("t", 0))[-MAX_SRCS:]
     keep["days"] = sorted(set(keep["days"]) | set(drop["days"]))[-MAX_DAYS:]
     keep["links"] = _redirect(keep["links"] + drop["links"], keep_id, keep_id, drop_id)

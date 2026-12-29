@@ -284,8 +284,12 @@ expect("纠正：提示里写着别拿自己的印象判她错", "别拿你自�
 ev = AstrMessageEvent(sender="555", group=G, text="你们看那个小傻龙了吗", name="555")
 req = ProviderRequest(system_prompt="人设")
 run(plugin.inject(ev, req))
+expect("私聊条目不进入群聊", "陈千语" in req.system_prompt or "兄长大人跟你说的" in req.system_prompt, False)
+ev = AstrMessageEvent(sender=OWNER, text=ev.message_str)
+req = ProviderRequest(system_prompt="人设")
+run(plugin.inject(ev, req))
 expect("聊到了：给她看【你知道的】", "【你知道的】" in req.system_prompt and "陈千语" in req.system_prompt, True)
-expect("聊到了：群里也说兄长讲的", "兄长大人跟你说的" in req.system_prompt, True)
+expect("聊到了：在原私聊标出来源", "兄长大人跟你说的" in req.system_prompt, True)
 req1 = ProviderRequest(system_prompt="人设")
 run(plugin.inject(AstrMessageEvent(sender=OWNER, text="佳树你最近学到啥新东西了没"), req1))
 expect("问最近学到什么：给最近学到的", ("【你最近学到的】" in req1.system_prompt, "陈千语" in req1.system_prompt), (True, True))
@@ -701,7 +705,7 @@ async def fake_model_id(*a, **k):
 pr.body.generate, pr.body.model_id = fake_generate, fake_model_id
 ev_q = AstrMessageEvent(sender=OWNER, text="小镇读到哪了", name="晴川")
 run(pr.inject(ev_q, ProviderRequest(system_prompt="人设")))
-rsp = LLMResponse(f"佳树读到第 9 段了，车站那里好难过&&sad&&")
+rsp = LLMResponse("佳树读到第 9 段了，车站那里好难过&&sad&&")
 run(pr.reading_check(ev_q, rsp))
 expect("核对：给的是实际进度和读过的", (f"读完了第 1~{jt['pos']} 段" in checked[-1], f"- {jt['state']['moments'][0]['label']}：" in checked[-1],
                                   "第三章" in checked[-1]), (True, True, False))

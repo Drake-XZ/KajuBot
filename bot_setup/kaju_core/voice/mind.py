@@ -924,10 +924,12 @@ class StyleMind:
             event.set_extra("found_emotions", [])
             event.set_extra("meme_manager_legacy_probability_hit", False)
             want = str((plan or {}).get("表情包") or "").strip() or inline_cat
+            force = bool(want)
+            if not force and cleaned and not event.get_extra("_ks_guard_rejected") and not event.get_extra("kaju_style_busy"):
+                want = voice_meme.reaction_category((plan or {}).get("情绪", ""))
             if want:
                 lib = self._meme_lib()
                 chat_id = f"g{event.get_group_id()}" if event.get_group_id() else f"p{event.get_sender_id()}"
-                force = bool((plan or {}).get("表情包") or inline_cat)
                 img = lib.pick_image(want, chat_id, force=force)
                 if img is not None:
                     canon = lib.resolve_category(want)
@@ -1461,6 +1463,9 @@ class StyleMind:
         if kind == "群聊" and event.get_extra(brain.AT_ADD_KEY):  # 工具要这条一定 @ 谁（被骚扰找兄长）：回复器和核对也知道
             plan = {**plan, "@": list(dict.fromkeys([*(a.get("label") or "兄长大人" for a in event.get_extra(brain.AT_ADD_KEY)),
                                                      *(plan.get("@") or [])]))[:2]}
+        excluded = set()
+        if mismatch := event.get_extra("kaju_topic_mismatch"):
+            plan, excluded = voice_guard.focus_plan(plan, *mismatch, event.get_extra("kaju_visible_diary") or "")
         event.set_extra("_ks_plan", plan)  # follow_through 看“答应：…”有没有真做（11-19：答应“去查 Hoody”却没调工具）
         if kind == "群聊" and plan.get("回不回") == "不回":
             if event.get_extra("_chime_in") is True or str(cfg.get("planner_skip", "log")) == "group":
@@ -1511,6 +1516,10 @@ class StyleMind:
                 except Exception as e:  # noqa: BLE001
                     self.log.info(f"kaju_style: 再写一次没回{'' if held else fallback} {type(e).__name__}: {e}")
                     break
+            if new and any(n in new for n in excluded):
+                if again:
+                    continue
+                break
             if not new or (not strict and new.strip() == draft.strip()):
                 why = "一样" if new else "不像回复"
                 self.log.info(f"kaju_style: 写的结果不用（{why}）{'，再写一次' if again else ''}")

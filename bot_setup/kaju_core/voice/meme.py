@@ -21,6 +21,24 @@ IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 _INLINE_TAG = re.compile(
     r"(?i)(?:\[(?:表情包?|sticker|meme|emoji)\s*[：:]\s*([^\]]{1,30})\s*\]|&&([^&\n]{1,30})&&)"
 )
+_REACTIONS = (
+    ("proud", ("得意", "自豪")),
+    ("shy", ("害羞", "脸红")),
+    ("surprised", ("惊喜",)),
+    ("happy", ("开心", "高兴", "兴奋")),
+)
+
+
+def reaction_category(emotion: str) -> str:
+    """Use only this turn's planned reaction. Avoid negated or mixed signals."""
+    if not isinstance(emotion, str) or re.search(
+        r"不|没|难过|失落|委屈|生气|担心|安慰|道歉|低落|勉强|伤心|害怕|假装|想让|希望", emotion
+    ):
+        return ""
+    for category, cues in _REACTIONS:
+        if any(cue in emotion for cue in cues):
+            return category
+    return ""
 
 
 def _read_json(path: Path, default: Any) -> Any:

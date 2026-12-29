@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +20,19 @@ except ImportError:  # pragma: no cover
 ACTIVE_RETRIEVAL_STATUSES = ("active", "faded")
 
 
+def normalize_key(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+
+def normalize_platform(raw: str | None) -> str:
+    p = str(raw or "qq").strip().lower()
+    return "qq" if p in ("", "aiocqhttp", "onebot") else p
+
+
+def qualified_chat(platform: str, chat: str) -> str:
+    return chat if platform == "qq" or chat.startswith(platform + ":") else f"{platform}:{chat}"
+
+
 @dataclass(frozen=True)
 class QueryContext:
     """Strict access-control context evaluated in SQL BEFORE any scoring."""
@@ -27,35 +42,26 @@ class QueryContext:
     is_owner: bool = False
     include_groups_for_owner: bool = False
     allow_quarantined: bool = False
+    platform: str = "qq"
+
+    @property
+    def scope(self) -> str:
+        if not self.is_private:
+            return "group"
+        return "private_owner" if self.is_owner else "private_other"
 
     def memory_scope_sql(self) -> tuple[str, list[Any]]:
         """Return (where_clause, params) enforcing hard privacy boundaries at SQL level."""
-        clauses: list[str] = []
-        params: list[Any] = []
-        if not self.is_private:
-            # Group chat: ONLY this exact group + public. NEVER private_owner, private_other, other groups, or quarantined.
-            clauses.append("((privacy_scope = 'group' AND chat_id = ?) OR privacy_scope = 'public')")
-            params.append(self.chat_id)
-        elif self.is_owner:
-            # Owner private chat: own private chat + public (+ group summaries when explicitly enabled).
-            # NEVER private_other!
-            if self.include_groups_for_owner:
-                clauses.append(
-                    "((privacy_scope = 'private_owner' AND chat_id = ?) OR privacy_scope IN ('group', 'public'))"
-                )
-            else:
-                clauses.append("((privacy_scope = 'private_owner' AND chat_id = ?) OR privacy_scope = 'public')")
-            params.append(self.chat_id)
-            if self.allow_quarantined:
-                clauses[-1] = f"({clauses[-1]} OR privacy_scope = 'quarantined')"
-        else:
-            # Non-owner private chat: ONLY this exact private_other chat + public. NEVER owner or group!
-            clauses.append("((privacy_scope = 'private_other' AND chat_id = ?) OR privacy_scope = 'public')")
-            params.append(self.chat_id)
-
+        visible = ["(privacy_scope = ? AND chat_id = ?)", "privacy_scope = 'public'"]
+        params: list[Any] = [self.platform, self.scope, self.chat_id]
         statuses = list(ACTIVE_RETRIEVAL_STATUSES)
-        if self.allow_quarantined and self.is_owner:
-            statuses.append("quarantined")
+        if self.is_private and self.is_owner:
+            if self.include_groups_for_owner:
+                visible.append("privacy_scope = 'group'")
+            if self.allow_quarantined:
+                visible.append("privacy_scope = 'quarantined'")
+                statuses.append("quarantined")
+        clauses = ["platform = ?", "superseded_by = ''", "(" + " OR ".join(visible) + ")"]
         placeholders = ",".join("?" for _ in statuses)
         clauses.append(f"status IN ({placeholders})")
         params.extend(statuses)
@@ -63,7 +69,7 @@ class QueryContext:
 
 
 def _fts_query(query: str, max_terms: int = 16) -> str:
-    tokens = list(dict.fromkeys(tokenize_fts(query).split()))[:max_terms]
+    tokens = list(dict.fromkeys(t for t in tokenize_fts(query).split() if len(t) > 1))[:max_terms]
     if not tokens:
         return ""
     escaped = [f'"{t.replace(chr(34), "")}"' for t in tokens if t.replace('"', "").strip()]
@@ -112,6 +118,24 @@ class HybridRetriever:
         self.store = store
         self.embed = embed_service
 
+    def previous_topic(self, ctx: QueryContext, sender: str, before: float, raw_id: int = 0) -> str:
+        """Only the immediately preceding exchange, never another speaker's thread."""
+        with self.store.db.readonly() as conn:
+            rows = conn.execute(
+                """SELECT role, sender_id, content FROM raw_messages
+                   WHERE platform=? AND chat_id=? AND scope=? AND ts BETWEEN ? AND ?
+                   AND id<>? ORDER BY ts DESC, id DESC LIMIT 2""",
+                (ctx.platform, ctx.chat_id, ctx.scope, before - 480, before, raw_id),
+            ).fetchall()
+        if (len(rows) != 2 or rows[0]["role"] != "assistant"
+                or rows[1]["role"] != "user" or not sender or rows[1]["sender_id"] != sender):
+            return ""
+        from ..memory.review import content_words
+
+        last = rows[1]["content"][:160]
+        common = content_words(last) & content_words(rows[0]["content"][:200])
+        return max((w for w in common if len(w) >= 3), key=lambda w: (len(w), w), default="")
+
     async def search_memories(
         self,
         query: str,
@@ -139,7 +163,10 @@ class HybridRetriever:
             eligible_rows = conn.execute(
                 f"""
                 SELECT id, kind, content, summary, chat_id, owner_qq, privacy_scope,
-                       is_subjective, importance, retention, uses, emotion, status,
+                       CASE WHEN owner_qq <> '' AND json_valid(evidence_json)
+                            AND json_extract(evidence_json, '$[0].sender_id') = owner_qq
+                            THEN json_extract(evidence_json, '$[0].sender_name') END AS speaker,
+                       source_ref, is_subjective, importance, retention, uses, emotion, status,
                        event_ts, created_at
                 FROM memories
                 WHERE {where_sql}
@@ -155,7 +182,18 @@ class HybridRetriever:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
             }
 
-        eligible = {str(r["id"]): dict(r) for r in eligible_rows}
+        eligible = {}
+        for row in eligible_rows:
+            item = dict(row)
+            speaker = item["speaker"]
+            if item["kind"] == "person_fact" and item["source_ref"].startswith("batch_extract:") and not speaker:
+                continue
+            if speaker:
+                speaker = "".join(c for c in speaker if c.isprintable() and c not in "<>[]")[:40]
+                item["speaker"] = speaker
+                if speaker and not item["content"].startswith(speaker):
+                    item["content"] = f"{speaker}：{item['content']}"
+            eligible[row["id"]] = item
         eligible_ids = list(eligible.keys())
 
         # 1. Lexical recall via FTS5 strictly intersected with SQL-filtered eligible_ids
@@ -169,10 +207,11 @@ class HybridRetriever:
                         SELECT owner_id, bm25(search_fts) AS rank_score
                         FROM search_fts
                         WHERE owner_type = 'memory' AND search_fts MATCH ?
+                          AND owner_id IN (SELECT value FROM json_each(?))
                         ORDER BY rank_score ASC
                         LIMIT ?
                         """,
-                        (fts_q, recall_limit * 4),
+                        (fts_q, json.dumps(eligible_ids), recall_limit),
                     ).fetchall()
                 except Exception:  # noqa: BLE001
                     fts_rows = []
@@ -212,6 +251,12 @@ class HybridRetriever:
                 sorted(vec_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:recall_limit], start=1
             ):
                 vec_ranks[oid] = rank_i
+
+        # The speaker's name isn't necessarily present in the indexed claim.
+        for oid, item in eligible.items():
+            name = item["speaker"]
+            if name and len(name) >= 2 and name.casefold() in query.casefold():
+                fts_ranks.setdefault(oid, 1)
 
         # 3. RRF Fusion + bounded importance/retention tie-breaker (zero hits if neither matched!)
         cand_ids = set(fts_ranks) | set(vec_ranks)
@@ -254,8 +299,19 @@ class HybridRetriever:
             final_pairs = [(oid, rrf_val, None) for rrf_val, oid in top_cands[:top_k]]
 
         hits = []
+        seen = set()
+        key = normalize_key(query)
         for oid, rrf_val, rscore in final_pairs:
-            item = dict(eligible[oid])
+            item = eligible[oid]
+            body = normalize_key(item["content"])
+            exact = len(key) >= 2 and key in body
+            if rscore is not None:
+                relevant = rscore >= 0.20
+            else:
+                relevant = vec_scores.get(oid, 0) >= 0.55 or (oid in fts_ranks and not vec_scores)
+            if not (exact or relevant) or body in seen:
+                continue
+            seen.add(body)
             item["is_subjective"] = bool(item.get("is_subjective"))
             item["rrf_score"] = round(rrf_val, 6)
             item["vec_score"] = round(vec_scores[oid], 4) if oid in vec_scores else None
@@ -278,42 +334,55 @@ class HybridRetriever:
         top_k: int = 6,
         query_vec: list[float] | None = None,
         turn: Any = None,
+        docs_text: str = "",
+        partial: bool = False,
+        local_ids: tuple[str, ...] = (),
+        blocked_ids: set[str] | None = None,
     ) -> list[dict]:
-        """Search knowledge cards obeying privacy scope intersection."""
-        if not ctx.is_private:
-            scope_sql = "privacy_scope IN ('public', 'group')"
-        elif ctx.is_owner:
-            scope_sql = "privacy_scope IN ('public', 'group', 'private_owner')"
-        else:
-            scope_sql = "privacy_scope IN ('public', 'private_other')"
+        """Source chats are platform-qualified. Mixed legacy cards cannot be split safely."""
+        from ..learn import book
 
+        chat = qualified_chat(ctx.platform, ctx.chat_id)
+        scope_sql = """
+            status = 'active' AND merged_into = '' AND CASE WHEN json_valid(source_chats_json)
+            THEN json_type(source_chats_json) = 'array' AND (
+                (privacy_scope = 'public' AND json_array_length(source_chats_json) = 0)
+                OR (privacy_scope IN ('public', ?) AND json_array_length(source_chats_json) = 1
+                    AND json_extract(source_chats_json, '$[0]') = ?)
+            ) ELSE 0 END
+        """
+        params = (ctx.scope, chat)
         with self.store.db.readonly() as conn:
+            if blocked_ids is not None:
+                # A stale book.json copy may not override a deletion or a stricter database scope.
+                blocked_ids.update(r[0] for r in conn.execute(
+                    f"SELECT id FROM knowledge_cards WHERE NOT COALESCE(({scope_sql}), 0)", params
+                ))
+            if local_ids:
+                scope_sql += " AND id NOT IN (SELECT value FROM json_each(?))"
+                params += (json.dumps(local_ids),)
             rows = conn.execute(
-                f"SELECT * FROM knowledge_cards WHERE status = 'active' AND {scope_sql}"
+                f"SELECT * FROM knowledge_cards WHERE {scope_sql} ORDER BY created_at DESC", params
             ).fetchall()
-        if not rows:
-            return []
+        if not query.strip() and not docs_text:
+            return [self.store.knowledge._card_row(r) for r in rows[:top_k]]
         eligible = {str(r["id"]): self.store.knowledge._card_row(r) for r in rows}
-        # Extra chat_id guard for non-public cards
-        if not ctx.is_private or not ctx.is_owner:
-            filtered = {}
-            for cid, card in eligible.items():
-                if card["privacy_scope"] == "public":
-                    filtered[cid] = card
-                elif ctx.chat_id in card["source_chats"]:
-                    filtered[cid] = card
-            eligible = filtered
         if not eligible:
             return []
 
+        exact = {cid for cid, card in eligible.items() if book.mentioned(card, query, partial=partial)
+                 or (docs_text and book.mentioned(card, docs_text))}
         fts_ranks: dict[str, int] = {}
         fts_q = _fts_query(query)
         if fts_q:
             with self.store.db.readonly() as conn:
                 try:
                     fts_rows = conn.execute(
-                        "SELECT owner_id, bm25(search_fts) AS r FROM search_fts WHERE owner_type = 'knowledge' AND search_fts MATCH ? ORDER BY r ASC LIMIT 60",
-                        (fts_q,),
+                        f"""SELECT owner_id, bm25(search_fts) AS r FROM search_fts
+                            WHERE owner_type = 'knowledge' AND search_fts MATCH ?
+                            AND owner_id IN (SELECT id FROM knowledge_cards WHERE {scope_sql})
+                            ORDER BY r ASC LIMIT 60""",
+                        (fts_q, *params),
                     ).fetchall()
                 except Exception:  # noqa: BLE001
                     fts_rows = []
@@ -333,24 +402,19 @@ class HybridRetriever:
             except Exception:  # noqa: BLE001
                 qvec = None
         if qvec:
-            ids = list(eligible.keys())
             with self.store.db.readonly() as conn:
-                vrows = []
-                for off in range(0, len(ids), 400):
-                    chunk = ids[off : off + 400]
-                    ph = ",".join("?" for _ in chunk)
-                    vrows.extend(
-                        conn.execute(
-                            f"SELECT owner_id, vec, dim FROM vectors WHERE owner_type = 'knowledge' AND owner_id IN ({ph})",
-                            chunk,
-                        ).fetchall()
-                    )
-            vec_scores = _cosine_batch(qvec, [(str(r["owner_id"]), r["vec"], int(r["dim"])) for r in vrows])
+                vrows = conn.execute(
+                    f"""SELECT owner_id, vec, dim FROM vectors WHERE owner_type = 'knowledge'
+                        AND owner_id IN (SELECT id FROM knowledge_cards WHERE {scope_sql})""", params
+                ).fetchall()
+            vec_scores = _cosine_batch(
+                qvec, [(r["owner_id"], r["vec"], r["dim"]) for r in vrows if r["owner_id"] in eligible]
+            )
             for rk, (oid, sc) in enumerate(sorted(vec_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:30], start=1):
                 if sc >= 0.35:
                     vec_ranks[oid] = rk
 
-        cands = set(fts_ranks) | set(vec_ranks)
+        cands = exact | set(fts_ranks) | set(vec_ranks)
         scored = []
         now = time.time()
         for oid in cands:
@@ -359,7 +423,7 @@ class HybridRetriever:
                 1.0 / (60.0 + fts_ranks[oid]) if oid in fts_ranks else 0.0
             )
             ret = self.store.knowledge.retention_of(card, now)
-            scored.append((rrf + 0.001 * ret, oid))
+            scored.append((int(oid in exact) + rrf + 0.001 * ret, oid))
         scored.sort(key=lambda p: (-p[0], p[1]))
         out = []
         for sc, oid in scored[:top_k]:

@@ -33,8 +33,10 @@ from kaju_core import parts, paths, people  # noqa: E402
 from kaju_core.actions.ledger import FollowThroughLedger  # noqa: E402
 from kaju_core.infra import default_service  # noqa: E402
 from kaju_core.mem import UnifiedMemoryStore  # noqa: E402
+from kaju_core.mem.attribution import evidence_for, source_for  # noqa: E402
 from kaju_core.mem.extractor import BatchExtractor  # noqa: E402
-from kaju_core.mem.search import HybridRetriever, QueryContext, index_missing_vectors  # noqa: E402
+from kaju_core.mem.search import HybridRetriever, QueryContext, index_missing_vectors, normalize_platform, qualified_chat  # noqa: E402
+from kaju_core.memory.carry import is_followup  # noqa: E402
 from kaju_core.voice.meme import MemeLibrary  # noqa: E402
 
 PLUGIN_NAME = "astrbot_plugin_kaju"
@@ -56,7 +58,7 @@ def _is_owner_identity(platform: str, user_id: str, body: AstrBody | None) -> bo
     uid = str(user_id or "").strip()
     if not uid:
         return False
-    norm_plat = _norm_platform(platform)
+    norm_plat = normalize_platform(platform)
     try:
         reg = people.registry()
         if reg.owner():
@@ -65,13 +67,6 @@ def _is_owner_identity(platform: str, user_id: str, body: AstrBody | None) -> bo
         pass
     owner = _resolve_owner_qq(body)
     return bool(owner and uid == owner)
-
-
-def _norm_platform(raw: str | None) -> str:
-    p = str(raw or "qq").strip().lower()
-    if p in ("", "aiocqhttp", "onebot", "qq"):
-        return "qq"
-    return p
 
 
 def _fmt_date(ts: float | int | None) -> str:
@@ -93,6 +88,20 @@ class KajuContainer:
     memes: MemeLibrary
     ledger: FollowThroughLedger
     compat: CompatRegistry
+    owner_include_groups: bool = False
+
+    def query_context(self, event: AstrMessageEvent) -> QueryContext:
+        platform = normalize_platform(event.get_platform_name() if hasattr(event, "get_platform_name") else "qq")
+        gid = str(event.get_group_id() or "").strip()
+        sid = str(event.get_sender_id() or "").strip()
+        chat = f"g{gid}" if gid else f"p{sid}"
+        return QueryContext(
+            chat_id=qualified_chat(platform, chat),
+            platform=platform,
+            is_private=not gid,
+            is_owner=_is_owner_identity(platform, sid, self.body),
+            include_groups_for_owner=self.owner_include_groups,
+        )
 
     async def store_inner_voice(self, entry: dict) -> tuple[str, str, str]:
         """Persist a subjective `kaju_heart` inner voice entry directly into `kaju_mem.db`."""
@@ -188,6 +197,7 @@ class KajuBridge(Star):
             memes=memes,
             ledger=ledger,
             compat=compat,
+            owner_include_groups=bool(self.config.get("owner_include_groups", False)),
         )
         self._seed_extract_watermark()
         self._bg_task: asyncio.Task | None = None
@@ -227,27 +237,6 @@ class KajuBridge(Star):
                 return True
         return False
 
-    def _event_scope(self, event: AstrMessageEvent) -> tuple[QueryContext, str, str, str]:
-        """Compute strict (QueryContext, platform, chat_id, privacy_scope) from AstrMessageEvent."""
-        platform = _norm_platform(event.get_platform_name() if hasattr(event, "get_platform_name") else "qq")
-        gid = str(event.get_group_id() or "").strip() if hasattr(event, "get_group_id") else ""
-        sid = str(event.get_sender_id() or "").strip() if hasattr(event, "get_sender_id") else ""
-        is_owner = _is_owner_identity(platform, sid, self.body)
-        if gid:
-            chat_id = f"g{gid}" if platform == "qq" else f"{platform}:g{gid}"
-            scope = "group"
-            ctx = QueryContext(chat_id=chat_id, is_private=False, is_owner=is_owner)
-        else:
-            chat_id = f"p{sid}" if platform == "qq" else f"{platform}:p{sid}"
-            scope = "private_owner" if is_owner else "private_other"
-            ctx = QueryContext(
-                chat_id=chat_id,
-                is_private=True,
-                is_owner=is_owner,
-                include_groups_for_owner=bool(self.config.get("owner_include_groups", False)),
-            )
-        return ctx, platform, chat_id, scope
-
     @staticmethod
     def _format_memory_lines(hits: list[dict], *, max_chars: int = 240) -> list[str]:
         lines: list[str] = []
@@ -278,13 +267,14 @@ class KajuBridge(Star):
         text = str(event.get_message_str() or "").strip()
         if not text or text.startswith("/"):
             return
-        _ctx, platform, chat_id, scope = self._event_scope(event)
+        ctx = self.container.query_context(event)
+        platform, chat_id, scope = ctx.platform, ctx.chat_id, ctx.scope
         sid = str(event.get_sender_id() or "").strip() if hasattr(event, "get_sender_id") else ""
         sname = str(event.get_sender_name() or "").strip() if hasattr(event, "get_sender_name") else ""
         msg_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "").strip()
         source_key = f"in:{platform}:{chat_id}:{msg_id}" if msg_id else None
         try:
-            self.container.memory_store.raw.append(
+            raw_id = self.container.memory_store.raw.append(
                 chat_id=chat_id,
                 scope=scope,
                 content=text[:2000],
@@ -295,6 +285,7 @@ class KajuBridge(Star):
                 role="user",
                 source_key=source_key,
             )
+            event.set_extra("kaju_raw_id", raw_id)
         except Exception as exc:  # noqa: BLE001
             self.body.log.debug(f"kaju_bridge: 原始消息写入跳过: {exc}")
 
@@ -308,7 +299,8 @@ class KajuBridge(Star):
         reply = str(getattr(resp, "completion_text", "") or "").strip()
         if not reply or "[SKIP]" in reply.upper() or "[DONE]" in reply.upper():
             return
-        _ctx, platform, chat_id, scope = self._event_scope(event)
+        ctx = self.container.query_context(event)
+        platform, chat_id, scope = ctx.platform, ctx.chat_id, ctx.scope
         try:
             self.container.memory_store.raw.append(
                 chat_id=chat_id,
@@ -338,9 +330,18 @@ class KajuBridge(Star):
         query = re.sub(r"\[(?:Image Attachment|Image in this message|Video|Voice|File):[^\]]*\]", " ", query).strip()
         if len(query) < 2 or query.startswith("/"):
             return
-        ctx, _platform, _chat_id, _scope = self._event_scope(event)
+        ctx = self.container.query_context(event)
         top_k = max(1, min(int(self.config.get("retrieve_top_k", 6) or 6), 10))
         try:
+            if len(query) <= 40 and getattr(req, "contexts", None):
+                topic = self.container.retriever.previous_topic(
+                    ctx, str(event.get_sender_id()), float(getattr(event, "created_at", 0) or time.time()),
+                    event.get_extra("kaju_raw_id") or 0,
+                )
+                if topic and topic not in query.casefold():
+                    event.set_extra("kaju_previous_topic", topic)
+                    if is_followup(query):
+                        query = f"{topic} {query}"
             res = await self.container.retriever.search_memories(query, ctx, top_k=top_k, turn=event)
         except Exception as exc:  # noqa: BLE001
             self.body.log.warning(f"kaju_bridge: 长期记忆检索失败: {type(exc).__name__}: {exc}")
@@ -377,7 +378,7 @@ class KajuBridge(Star):
         q = str(query or "").strip()
         if not q:
             return "未提供检索关键词。"
-        ctx, _platform, _chat_id, _scope = self._event_scope(event)
+        ctx = self.container.query_context(event)
         limit = max(1, min(int(top_k or 6), 12))
         res = await self.container.retriever.search_memories(q, ctx, top_k=limit, turn=event)
         hits = res.get("hits") or []
@@ -399,7 +400,8 @@ class KajuBridge(Star):
         body = str(text or "").strip()
         if not body:
             return "未写入：内容为空。"
-        _ctx, platform, chat_id, scope = self._event_scope(event)
+        ctx = self.container.query_context(event)
+        platform, chat_id, scope = ctx.platform, ctx.chat_id, ctx.scope
         sid = str(event.get_sender_id() or "").strip() if hasattr(event, "get_sender_id") else ""
         raw_kind = str(kind or "summary").strip().lower()
         if body.lstrip().startswith("【佳树心里】") or raw_kind == "inner_voice":
@@ -414,8 +416,20 @@ class KajuBridge(Star):
         else:
             mem_kind = "summary"
             subjective = False
+        evidence = []
+        owner = sid if ctx.is_private else ""
+        if mem_kind == "person_fact":
+            raw_id = event.get_extra("kaju_raw_id")
+            rows = self.container.memory_store.raw.by_ids([raw_id]) if raw_id else []
+            source = source_for(rows, sid, fact=body)
+            if source and (source["platform"], source["chat_id"], source["scope"]) == (platform, chat_id, scope):
+                evidence = evidence_for(source)
+                owner = source["sender_id"]
+            else:
+                mem_kind, owner = "summary", ""
         imp = max(1, min(3, int(importance or 2)))
-        mid = "tool_" + hashlib.sha1(f"{chat_id}:{mem_kind}:{body[:120]}".encode("utf-8")).hexdigest()[:14]
+        key = f"{chat_id}:{mem_kind}:{body[:120]}" + (f":{owner}" if evidence else "")
+        mid = "tool_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:14]
         now = time.time()
         self.container.memory_store.memories.upsert(
             mem_id=mid,
@@ -423,7 +437,8 @@ class KajuBridge(Star):
             content=body[:1200],
             platform=platform,
             chat_id=chat_id,
-            owner_qq=sid if scope in ("private_owner", "private_other") else "",
+            owner_qq=owner,
+            evidence=evidence,
             privacy_scope=scope,
             is_subjective=subjective,
             importance=imp,

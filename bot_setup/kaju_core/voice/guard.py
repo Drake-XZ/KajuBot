@@ -30,6 +30,24 @@ class GuardOutcome:
     risk_reason: str = ""
 
 
+def focus_plan(plan: dict, topic: str, unrelated: set[str], diary: str) -> tuple[dict, set[str]]:
+    """Keep the on-topic evidence if unrelated recent speakers displaced it."""
+    evidence = [s for s in re.split(r"[。！？；\n]", diary) if topic in s.casefold()]
+    excluded = {n for n in unrelated if evidence and not any(n in s for s in evidence)}
+    points = plan.get("要表达的") or []
+    relevant = [p for p in plan.get("背景") or [] if topic in p.casefold() and not any(n in p for n in excluded)]
+    if not relevant or not any(n in p for n in excluded for p in points):
+        return plan, set()
+    if any(not p.startswith(("回答：", "分享：", "反应：")) for p in points):
+        return plan, set()
+    kept = [p for p in points if not any(n in p for n in excluded)]
+    return {
+        **plan,
+        "要表达的": [relevant[0], *kept],
+        "背景": [p for p in plan["背景"] if p != relevant[0]],
+    }, excluded
+
+
 def deterministic_check(
     draft: str,
     candidate: str,

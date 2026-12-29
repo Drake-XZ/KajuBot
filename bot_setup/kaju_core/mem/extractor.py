@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from collections import defaultdict
 from typing import Any
@@ -10,7 +11,8 @@ from typing import Any
 from kaju_core.infra.json_extract import extract_json
 from kaju_core.slots import generate_slot
 
-from .repos import UnifiedMemoryStore, intersect_scopes
+from .attribution import evidence_for, sender_ref, source_for
+from .repos import UnifiedMemoryStore
 
 EXTRACTOR_SYSTEM = (
     "你是温水佳树的后台记忆整理器。阅读同一段聊天记录，仅输出一个合法 JSON 对象，字段如下：\n"
@@ -27,12 +29,14 @@ EXTRACTOR_SYSTEM = (
 def _format_segment(rows: list[dict]) -> str:
     lines = []
     for r in rows:
-        who = r.get("sender_name") or r.get("sender_id") or r.get("role")
         text = r.get("content", "")
         caps = r.get("captions") or []
         if caps:
             text = f"{text} [图注: {' ; '.join(str(c)[:80] for c in caps)}]"
-        lines.append(f"[{r['id']}] {who}: {text[:500]}")
+        lines.append(json.dumps({
+            "msg_id": r["id"], "role": r["role"], "sender_id": sender_ref(r),
+            "sender_name": r["sender_name"], "content": text[:500],
+        }, ensure_ascii=False))
     return "\n".join(lines)
 
 
@@ -51,23 +55,19 @@ class BatchExtractor:
 
     async def run_once(self, *, max_messages: int = 200, min_segment_messages: int = 2) -> dict[str, int]:
         """Consume raw_messages after main watermark and write all derived artifacts atomically."""
-        last_id, _ = self.store.ops.get_watermark(self.TASK_MAIN)
-        rows = self.store.raw.since_id(last_id, limit=max_messages)
-        if not rows:
-            return {"processed": 0, "memories": 0, "keepsakes": 0, "loops": 0, "knowledge": 0}
-
-        by_chat: dict[str, list[dict]] = defaultdict(list)
-        for r in rows:
-            by_chat[str(r["chat_id"])].append(r)
-
         stats = {"processed": 0, "memories": 0, "keepsakes": 0, "loops": 0, "knowledge": 0}
-        max_done_id = last_id
-        for chat_id, seg in by_chat.items():
-            seg_max_id = max(int(r["id"]) for r in seg)
+        last_id, cursor = self.store.ops.get_watermark(self.TASK_MAIN)
+        rows = self.store.raw.by_ids(cursor.get("pending_ids", [])) + self.store.raw.since_id(last_id, limit=max_messages)
+        by_chat = defaultdict(list)
+        for r in rows:
+            by_chat[r["platform"], r["chat_id"], r["scope"]].append(r)
+
+        ready = []
+        pending = []
+        for (platform, chat_id, scope), seg in by_chat.items():
             if len(seg) < min_segment_messages:
+                pending.extend(r["id"] for r in seg)
                 continue
-            scope = intersect_scopes([str(r["scope"]) for r in seg])
-            platform = str(seg[0].get("platform") or "qq")
             prompt = f"会话: {chat_id} (隐私作用域: {scope})\n聊天记录:\n{_format_segment(seg)}"
             raw = await generate_slot(
                 self.body, "memory", prompt, EXTRACTOR_SYSTEM, timeout=45.0,
@@ -75,16 +75,20 @@ class BatchExtractor:
             )
             parsed = extract_json(raw, dict)
             if not isinstance(parsed, dict):
+                pending.extend(r["id"] for r in seg)
                 continue
-            self._persist_segment(chat_id, platform, scope, seg, parsed, stats)
-            max_done_id = max(max_done_id, seg_max_id)
-            stats["processed"] += len(seg)
+            ready.append((chat_id, platform, scope, seg, parsed))
 
-        if max_done_id > last_id:
-            self.store.ops.set_watermark(self.TASK_MAIN, max_done_id)
-            self.store.ops.set_watermark(self.TASK_KEEPSAKE, max_done_id)
-            self.store.ops.set_watermark(self.TASK_LOOP, max_done_id)
-            self.store.ops.set_watermark(self.TASK_KNOWLEDGE, max_done_id)
+        # Track skipped rows independently of the scan position. Do not hold a DB lock during inference.
+        if rows and (ready or rows[-1]["id"] > last_id):
+            with self.store.db.transaction():
+                if self.store.ops.get_watermark(self.TASK_MAIN) != (last_id, cursor):
+                    return stats
+                for chat_id, platform, scope, seg, parsed in ready:
+                    self._persist_segment(chat_id, platform, scope, seg, parsed, stats)
+                    stats["processed"] += len(seg)
+                for task in (self.TASK_MAIN, self.TASK_KEEPSAKE, self.TASK_LOOP, self.TASK_KNOWLEDGE):
+                    self.store.ops.set_watermark(task, max(last_id, rows[-1]["id"]), {"pending_ids": pending})
         return stats
 
     def _persist_segment(
@@ -131,20 +135,23 @@ class BatchExtractor:
             fact = str(pf.get("fact") or "").strip()
             if not fact or fact.startswith("【佳树心里】"):
                 continue
-            fid = "pf_" + hashlib.sha1(f"{chat_id}:{pf.get('who', '')}:{fact}".encode()).hexdigest()[:14]
+            src = source_for(seg, str(pf.get("who") or "").strip(), fact=fact)
+            if not src:
+                continue
+            fid = "pf_" + hashlib.sha1(f"{chat_id}:{src['id']}:{fact}".encode()).hexdigest()[:14]
             self.store.memories.upsert(
                 mem_id=fid,
                 kind="person_fact",
                 content=fact,
                 platform=platform,
                 chat_id=chat_id,
-                owner_qq=str(pf.get("who") or ""),
+                owner_qq=src["sender_id"],
                 privacy_scope=scope,
                 is_subjective=False,
                 importance=max(2, importance),
                 source_ref=f"batch_extract:{chat_id}",
-                evidence=[{"msg_ids": evidence_ids}],
-                event_ts=event_ts,
+                evidence=evidence_for(src),
+                event_ts=src["ts"],
                 created_at=now,
                 updated_at=now,
             )
@@ -154,23 +161,25 @@ class BatchExtractor:
             if not isinstance(ks, dict):
                 continue
             mem = str(ks.get("memory") or "").strip()
-            if not mem:
+            quote = str(ks.get("quote") or "").strip()
+            src = source_for(seg, str(ks.get("who") or "").strip(), quote=quote)
+            if not mem or not quote or not src:
                 continue
-            kid = "ks_" + hashlib.sha1(f"{chat_id}:{mem}".encode()).hexdigest()[:14]
+            kid = "ks_" + hashlib.sha1(f"{chat_id}:{src['sender_id']}:{mem}".encode()).hexdigest()[:14]
             self.store.memories.upsert(
                 mem_id=kid,
                 kind="keepsake",
                 content=mem,
-                summary=str(ks.get("quote") or "")[:160],
+                summary=quote[:160],
                 platform=platform,
                 chat_id=chat_id,
-                owner_qq=str(ks.get("who") or ""),
+                owner_qq=src["sender_id"],
                 privacy_scope=scope,
                 is_subjective=False,
                 importance=max(2, importance),
                 source_ref=f"batch_extract:{chat_id}",
-                evidence=[{"msg_ids": evidence_ids, "quote": str(ks.get("quote") or "")[:200]}],
-                event_ts=event_ts,
+                evidence=evidence_for(src, quote),
+                event_ts=src["ts"],
                 created_at=now,
                 updated_at=now,
             )
@@ -180,15 +189,17 @@ class BatchExtractor:
             if not isinstance(lp, dict):
                 continue
             what = str(lp.get("what") or "").strip()
-            if not what:
+            src = source_for(seg, str(lp.get("who") or "").strip(), quote=str(lp.get("quote") or "").strip())
+            if not what or not src:
                 continue
-            lid = "lp_" + hashlib.sha1(f"{chat_id}:{what}".encode()).hexdigest()[:14]
+            lid = "lp_" + hashlib.sha1(f"{chat_id}:{src['sender_id']}:{what}".encode()).hexdigest()[:14]
             self.store.ops.upsert_loop(
                 loop_id=lid,
                 chat_id=chat_id,
                 privacy_scope=scope,
-                person_id=str(lp.get("who") or ""),
-                person_name=str(lp.get("name") or ""),
+                person_id=src["sender_id"],
+                person_name=src["sender_name"],
+                meta={"msg_ids": [src["id"]]},
                 what=what,
                 due_date=str(lp.get("due_date") or ""),
                 importance=max(1, importance),
@@ -197,8 +208,6 @@ class BatchExtractor:
             )
             stats["loops"] += 1
 
-        # World knowledge inherits source privacy scope unless learned in public/group context
-        card_scope = "public" if scope == "public" else scope
         for item in parsed.get("knowledge_items") or []:
             if not isinstance(item, dict):
                 continue
@@ -207,10 +216,14 @@ class BatchExtractor:
                 continue
             cid = hashlib.sha1(name.lower().encode("utf-8")).hexdigest()[:8]
             existing = self.store.knowledge.get_card(cid)
+            if existing and (existing["source_chats"] != [chat_id] or existing["privacy_scope"] != scope):
+                # Never merge a private fact into an existing card from another context.
+                cid = hashlib.sha1(f"{platform}:{scope}:{chat_id}:{name.casefold()}".encode()).hexdigest()[:16]
+                existing = self.store.knowledge.get_card(cid)
             if existing:
+                if existing["status"] != "active" or existing["merged_into"]:
+                    continue
                 merged_facts = list(dict.fromkeys([*existing["facts"], *(str(x) for x in (item.get("facts") or []) if x)]))
-                merged_scope = intersect_scopes([existing["privacy_scope"], card_scope])
-                merged_chats = list(dict.fromkeys([*existing["source_chats"], chat_id]))
                 self.store.knowledge.upsert_card(
                     card_id=cid,
                     name=existing["name"],
@@ -222,8 +235,8 @@ class BatchExtractor:
                     opinion=existing["opinion"],
                     links=existing["links"],
                     corrections=existing["corrections"],
-                    privacy_scope=merged_scope,
-                    source_chats=merged_chats,
+                    privacy_scope=scope,
+                    source_chats=[chat_id],
                     level=existing["level"],
                     uses=existing["uses"],
                     last_used=existing["last_used"],
@@ -238,7 +251,7 @@ class BatchExtractor:
                     kind=str(item.get("kind") or ""),
                     what=str(item.get("what") or ""),
                     facts=[str(x) for x in (item.get("facts") or []) if x],
-                    privacy_scope=card_scope,
+                    privacy_scope=scope,
                     source_chats=[chat_id],
                     last_seen=now,
                     created_at=now,

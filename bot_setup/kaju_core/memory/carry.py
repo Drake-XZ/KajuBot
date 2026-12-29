@@ -75,6 +75,10 @@ _SOURCE = re.compile(r"谁|哪|来源|原[文话句]|凭什么|听说|有没有|
                      r"记录|记错|记岔|搞混|记反|说反|再想|想想|不是我|我没说|编|靠谱|属实|核实|确认|怎么知道")
 
 
+def is_followup(text: str) -> bool:
+    return len(text) <= 24 and bool(_SOURCE.search(text) and _FOLLOW.fullmatch(text))
+
+
 def decide_carry(frame, *, session, sender, text, others=0, quoted=False):
     if not frame or not same_session(frame.session, session) or not sender:
         return CarryDecision()
@@ -82,8 +86,8 @@ def decide_carry(frame, *, session, sender, text, others=0, quoted=False):
     if not t or t.strip("？?！!。~ ") in ("嗯", "真的假的", "嗯嗯"):
         return CarryDecision()
     if sender == frame.sender:
-        if len(t) > 24 or (session.chat.startswith("g") and others > 12) or not _SOURCE.search(t):
+        if (session.chat.startswith("g") and others > 12) or not is_followup(t):
             return CarryDecision()
-    elif not quoted:
+    elif not quoted or not _FOLLOW.fullmatch(t):
         return CarryDecision()
-    return CarryDecision(frame.refs[:2]) if _FOLLOW.fullmatch(t) else CarryDecision()
+    return CarryDecision(frame.refs[:2])

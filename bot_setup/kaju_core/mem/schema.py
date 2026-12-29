@@ -442,7 +442,12 @@ class MemoryDB:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            # Repository calls can share a larger unit of work. Only its owner commits.
+            if self._conn.in_transaction:
+                yield self._conn
+                return
             try:
+                self._conn.execute("BEGIN IMMEDIATE")
                 yield self._conn
                 self._conn.commit()
             except Exception:

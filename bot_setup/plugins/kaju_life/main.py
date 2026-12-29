@@ -43,7 +43,7 @@ class KajuLife(LifeMind, Star):
 
     @filter.on_llm_response(priority=-100000)
     async def log_reply(self, event: AstrMessageEvent, resp: LLMResponse):
-        if event.get_group_id():
+        if event.get_group_id() or event.get_extra("_ks_meme_file"):
             event.set_extra("_kaju_life_group_reply", resp)
             return
         return await LifeMind.log_reply(self, event, resp)

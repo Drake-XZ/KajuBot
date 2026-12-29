@@ -125,6 +125,16 @@ class RawEventRepo:
             ).fetchall()
         return [self._row(r) for r in rows]
 
+    def by_ids(self, ids: list[int]) -> list[dict]:
+        if not ids:
+            return []
+        with self.db.readonly() as conn:
+            rows = conn.execute(
+                "SELECT * FROM raw_messages WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                (_jdump(ids),),
+            ).fetchall()
+        return [self._row(r) for r in rows]
+
     def recent_chat(self, chat_id: str, limit: int = 50) -> list[dict]:
         with self.db.readonly() as conn:
             rows = conn.execute(
@@ -476,35 +486,38 @@ class MemoryRepo:
         evidence_text: str,
         evidence_msg_id: str = "",
         actor: str = "system",
+        owner_qq: str | None = None,
+        evidence: list | None = None,
+        status: str = "active",
     ) -> str:
         """Replace a memory via an audited supersession chain (never blind-delete without evidence)."""
         if not evidence_text or not evidence_text.strip():
             raise ValueError("supersede requires non-empty evidence_text")
-        old = self.get(old_id)
-        if old is None:
-            raise KeyError(f"memory not found: {old_id}")
-        now = time.time()
-        new_id = uuid.uuid4().hex[:16]
-        self.upsert(
-            mem_id=new_id,
-            kind=old["kind"],
-            content=new_content,
-            summary="",
-            platform=old["platform"],
-            chat_id=old["chat_id"],
-            owner_qq=old["owner_qq"],
-            privacy_scope=old["privacy_scope"],
-            is_subjective=bool(old["is_subjective"]),
-            importance=old["importance"],
-            retention=max(0.8, float(old["retention"])),
-            source_ref=f"supersedes:{old_id}",
-            evidence=[{"msg_id": evidence_msg_id, "text": evidence_text[:300], "reason": reason}],
-            meta={**old["meta"], "supersedes": old_id},
-            event_ts=old["event_ts"],
-            created_at=now,
-            updated_at=now,
-        )
         with self.db.transaction() as conn:
+            old = self.get(old_id)
+            if old is None:
+                raise KeyError(f"memory not found: {old_id}")
+            if old["superseded_by"] or old["status"] not in ("active", "faded", "disputed"):
+                raise ValueError("cannot correct an inactive or already superseded memory")
+            unchanged = new_content == old["content"]
+            new_id = self.upsert(
+                kind=old["kind"],
+                content=new_content,
+                summary=old["summary"] if unchanged else "",
+                platform=old["platform"],
+                chat_id=old["chat_id"],
+                owner_qq=old["owner_qq"] if owner_qq is None else owner_qq,
+                privacy_scope=old["privacy_scope"],
+                is_subjective=bool(old["is_subjective"]),
+                importance=old["importance"],
+                retention=max(0.8, float(old["retention"])),
+                status=status,
+                source_ref=f"supersedes:{old_id}",
+                evidence=evidence or [{"msg_id": evidence_msg_id, "text": evidence_text[:300], "reason": reason}],
+                meta={**old["meta"], "supersedes": old_id},
+                event_ts=old["event_ts"],
+            )
+            now = time.time()
             conn.execute(
                 "UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?",
                 (new_id, now, old_id),
@@ -525,11 +538,14 @@ class MemoryRepo:
                 """,
                 (old_id, new_id, reason, evidence_text[:500], evidence_msg_id, actor, now),
             )
-        self.index.delete_index("memory", old_id)
-        with self.db.readonly() as conn:
-            child_rels = [r["id"] for r in conn.execute("SELECT id FROM relations WHERE memory_id = ?", (old_id,))]
-        for rid in child_rels:
-            self.index.delete_index("relation", rid)
+            if unchanged and status in ("active", "faded"):
+                conn.execute(
+                    "UPDATE vectors SET owner_id = ? WHERE owner_type = 'memory' AND owner_id = ?",
+                    (new_id, old_id),
+                )
+            self.index.delete_index("memory", old_id)
+            for row in conn.execute("SELECT id FROM relations WHERE memory_id = ?", (old_id,)):
+                self.index.delete_index("relation", row["id"])
         return new_id
 
     def forget(self, mem_id: str, *, reason: str = "decay", actor: str = "system") -> bool:

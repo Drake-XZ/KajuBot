@@ -18,6 +18,7 @@ for _p in (SETUP, SETUP / "plugins", HERE / "stubs"):
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
 from astrbot.api.provider import LLMResponse, ProviderRequest  # noqa: E402
 from astrbot.api.star import Context  # noqa: E402
+from group_peek.main import GroupPeek  # noqa: E402
 from kaju_astr import AstrBody  # noqa: E402
 from kaju_astr.compat import CompatPatch, CompatRegistry  # noqa: E402
 from kaju_basics import prefix as stable_prefix  # noqa: E402
@@ -56,6 +57,26 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
         raw = '{"局面":"说了"OK"！写着"hello world"","背景":["结尾是"爱你""]}'
         self.assertEqual(brain.loads_obj(raw), {"局面": "说了“OK”！写着“hello world”", "背景": ["结尾是“爱你”"]})
         self.assertEqual(brain.parse('{"局面":"结尾是"爱你""\n}')["局面"], "结尾是“爱你”")
+
+    async def test_unrelated_group_speakers_do_not_displace_previous_topic(self):
+        peek = object.__new__(GroupPeek)
+        peek._tz = None
+        msg = {"sender": {"nickname": "小乙"}, "user_id": 2, "time": 20,
+               "message": [{"type": "text", "data": {"text": "周一开会"}}]}
+        bot = SimpleNamespace(call_action=AsyncMock(return_value={"messages": [msg]}))
+        speakers = set()
+        args = (bot, {"id": "1", "name": "同学"}, "3", 10, 1, 0)
+        self.assertFalse(await peek._history(*args, focus="abc", speakers=speakers))
+        self.assertEqual(speakers, {"小乙"})
+        plan = {"要表达的": ["回答：小乙说周一开会"], "背景": ["记忆：小甲参加 ABC"]}
+        result, excluded = guard.focus_plan(plan, "abc", speakers, "小甲提过 ABC。小乙有组会。")
+        self.assertEqual(result["要表达的"], plan["背景"])
+        self.assertEqual(excluded, speakers)
+        for p in ["答应：我会问小乙", "纠正：小乙不是当事人"]:
+            mixed = {**plan, "要表达的": [*plan["要表达的"], p]}
+            self.assertEqual(guard.focus_plan(mixed, "abc", speakers, "小甲参加 ABC"), (mixed, set()))
+        msg["message"][0]["data"]["text"] = "ABC 明天开会"
+        self.assertIn("小乙", await peek._history(*args, focus="abc"))
 
     async def test_media_snapshot(self):
         mind = object.__new__(StyleMind)
@@ -332,14 +353,17 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
         # Keep retrieval/ingest offline and deterministic without real HTTP calls
         bridge.container.retriever.embed = None
         try:
-            owner_ev = AstrMessageEvent(sender="111111111", text="兄长大人最喜欢草莓奶油蛋糕")
+            owner_ev = AstrMessageEvent(sender="111111111", text="我最喜欢草莓奶油蛋糕")
             other_ev = AstrMessageEvent(sender="222222222", text="草莓奶油蛋糕")
             group_ev = AstrMessageEvent(sender="111111111", group="90001", text="草莓奶油蛋糕")
 
             # 1. ingest_text writes strictly to caller's scope & enforces subjective isolation
-            rec = await bridge.ingest_text(owner_ev, "兄长大人最喜欢草莓奶油蛋糕", kind="person_fact", importance=3)
+            await bridge.capture_incoming(owner_ev)
+            rec = await bridge.ingest_text(owner_ev, "最喜欢草莓奶油蛋糕", kind="person_fact", importance=3)
             self.assertIn("private_owner", rec)
             self.assertIn("person_fact", rec)
+            other = await bridge.ingest_text(owner_ev, "别人喜欢曲奇", kind="person_fact")
+            self.assertNotIn("person_fact", other)
 
             subj_rec = await bridge.ingest_text(owner_ev, "【佳树心里】今天很开心", kind="person_fact")
             self.assertIn("inner_voice", subj_rec)
@@ -384,7 +408,6 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
             ctx.stars = []
 
             # 4. Raw capture + watermark seeding on migrated DB
-            await bridge.capture_incoming(owner_ev)
             await bridge.capture_reply(owner_ev, LLMResponse("记好啦兄长大人"))
             self.assertEqual(bridge.container.memory_store.raw.count(), 2)
             bridge._seed_extract_watermark()

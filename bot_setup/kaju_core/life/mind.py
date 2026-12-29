@@ -151,6 +151,7 @@ class LifeMind:
             return
         note = self.diary.build_memory_note(self.diary.can_see_private(event))
         if note:
+            event.set_extra("kaju_visible_diary", note)
             req.system_prompt = (req.system_prompt or "") + note
 
     def doing_now(self, within_minutes: int = 120) -> str:

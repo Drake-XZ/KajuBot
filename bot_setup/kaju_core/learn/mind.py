@@ -48,6 +48,7 @@ import zoneinfo
 from typing import Any
 from kaju_core.slots import generate_slot  # noqa: E402  每项工作一格（11-18）
 from kaju_core import parts, paths, people  # noqa: E402
+from kaju_core.mem.search import normalize_platform, qualified_chat  # noqa: E402
 from kaju_core.life.diary import read_captions  # noqa: E402
 from kaju_core.learn import book as B  # noqa: E402
 from kaju_core.learn import extract as X  # noqa: E402
@@ -251,7 +252,8 @@ class LearnMind:
 
     def _chat(self, event: Turn) -> str:
         gid = str(event.get_group_id() or "")
-        return f"g{gid}" if gid else f"p{event.get_sender_id()}"
+        platform = normalize_platform(event.get_platform_name() if hasattr(event, "get_platform_name") else "qq")
+        return qualified_chat(platform, f"g{gid}" if gid else f"p{event.get_sender_id()}")
 
     def _who(self, qq: str, name: str = "") -> str:
         if qq in self._owners():
@@ -318,18 +320,20 @@ class LearnMind:
         q = await self._embed([text])
         if not q:
             return []
+        cards = (c for c in B.live(self.book) if not skip or c["id"] not in skip)
+        return [(s, c) for s, c in self._scores(cards, q[0])[:k] if s >= threshold]
+
+    def _scores(self, cards, vector: list[float]) -> list[tuple[float, dict]]:
         out = []
-        for c in B.live(self.book):
-            if skip and c["id"] in skip:
+        for c in cards:
+            if "vec_score" in c:
+                if c["vec_score"] is not None:
+                    out.append((c["vec_score"], c))
                 continue
             got = self._vec.get(c["id"])
-            if not got or got[0] != hashlib.sha1(self._card_text(c).encode()).hexdigest()[:10]:
-                continue
-            sim = _cos(q[0], got[1])
-            if sim >= threshold:
-                out.append((sim, c))
-        out.sort(key=lambda x: -x[0])
-        return out[:k]
+            if got and got[0] == hashlib.sha1(self._card_text(c).encode()).hexdigest()[:10]:
+                out.append((_cos(vector, got[1]), c))
+        return sorted(out, key=lambda x: -x[0])
 
     async def _known_for(self, text: str, k: int = 8) -> tuple[str, set[str]]:
         """抽取前给模型看的旧条目：提到名字的 + 意思近的。"""
@@ -1230,45 +1234,68 @@ class LearnMind:
         return None
 
     # ------------------------------------------------------------ 4. 用
-    async def _hits(self, text: str, docs_text: str, now: float) -> list[tuple[str, dict]]:
-        """这轮该给她看的：对方提到的（名字）、意思很近的、她正在看的东西里提到的。"""
+    async def _hits(self, event: Turn, text: str, docs_text: str, now: float, *, manual: bool = False):
+        """Resolve both on-turn knowledge and the explicit recall tool in one scoped view."""
+        limit = 3 if manual else int(self._cfg("use.max_cards", 4))
+        bridge = parts.get("kaju_bridge")
+        docs_text = docs_text[:2500]
+        query = text.strip()[:300]
+        recent = not manual and ASK_LEARNED.search(query)
+        vectors = await self._embed([query]) if not recent and len(query) >= 4 and (bridge or self._vec) else None
+        vector = vectors[0] if vectors else []
+        blocked = set()
+        rows = []
+        chat = self._chat(event)
+        if bridge:
+            ctx = bridge.query_context(event)
+            chat = ctx.chat_id
+            rows = await bridge.retriever.search_knowledge(
+                "" if recent else query, ctx, docs_text=docs_text, partial=manual, top_k=30,
+                query_vec=vector, turn=event, local_ids=tuple(self.book["cards"]), blocked_ids=blocked,
+            )
+        view = B.for_chat(self.book, chat, blocked)
+        for row in rows:
+            view["cards"][row["id"]] = B.from_knowledge(row)
+
         half = self._half()
-        out: list[tuple[str, dict]] = []
-        ids: set[str] = set()
-        for c in sorted(B.live(self.book), key=lambda c: -B.familiarity(c)):
-            if B.visible(c, now, half) and B.mentioned(c, text):
-                out.append(("said", c))
-                ids.add(c["id"])
+        cards = sorted((c for c in B.live(view) if B.visible(c, now, half)), key=lambda c: c["t1"], reverse=True)
+        if recent or not query:
+            cards = list({B.norm(c["name"]): c for c in reversed(cards)}.values())
+            cards.sort(key=B.familiarity, reverse=True)
+        hits, seen = [], set()
+
+        def add(why, card):
+            key = B.norm(card["name"])
+            if key and key not in seen and len(hits) < limit:
+                hits.append((why, card))
+                seen.add(key)
+
+        for c in cards:
+            if B.mentioned(c, text, partial=manual):
+                add("said", c)
         if docs_text:
-            for c in sorted(B.live(self.book), key=lambda c: -B.familiarity(c)):
-                if c["id"] not in ids and B.visible(c, now, half) and B.mentioned(c, docs_text[:2500]):
-                    out.append(("doc", c))
-                    ids.add(c["id"])
-        if len(text) >= 4 and len(out) < int(self._cfg("use.max_cards", 4)):
-            # 意思近的：bge-m3 实测真聊到的 ≥0.67，闲聊（"哈哈哈哈"）最高到 0.53，所以要过门槛、还要明显比第二名近；
-            # 字面对上三个字（"小傻龙是谁呀"↔说明里的"小傻龙玩偶"，0.56）的放宽到 0.5；没开向量模型时字面对上就算
+            for c in cards:
+                if B.mentioned(c, docs_text):
+                    add("doc", c)
+        if len(text) >= 4 and len(hits) < limit and not (manual and hits):
             grams = B.grams3(text)
-            worded = {c["id"]: c for c in B.live(self.book)
-                      if c["id"] not in ids and B.visible(c, now, half) and B.word_hit(c, grams)}
-            scored = await self._similar(text, 10 ** 6, 0.0)
+            scored = self._scores(cards, vector) if vector else []
             if scored:
                 top, second = scored[0][0], (scored[1][0] if len(scored) > 1 else 0.0)
-                thr = float(self._cfg("embed.use_threshold", 0.62))
-                # 第一名明显比第二名近，或者前两名都过了门槛（真跟两样都有关），才算"意思近"
-                clear = top - second >= float(self._cfg("embed.use_margin", 0.1)) or second >= thr
+                thr = float(self._cfg("embed.known_threshold", 0.55) if manual else self._cfg("embed.use_threshold", 0.62))
+                clear = manual or top - second >= float(self._cfg("embed.use_margin", 0.1)) or second >= thr
                 for sim, c in scored:
-                    if len(out) >= int(self._cfg("use.max_cards", 4)) or sim < 0.5:
+                    if len(hits) >= limit or sim < 0.5:
                         break
-                    if c["id"] in ids or not B.visible(c, now, half):
-                        continue
-                    if (sim >= thr and clear) or (c["id"] in worded and sim >= float(self._cfg("embed.word_threshold", 0.5))):
-                        out.append(("near", c))
-                        ids.add(c["id"])
-            elif worded and not self._vec:
-                for c in list(worded.values())[:2]:
-                    out.append(("near", c))
-                    ids.add(c["id"])
-        return out[: int(self._cfg("use.max_cards", 4))]
+                    if (sim >= thr and clear) or (B.word_hit(c, grams) and sim >= float(self._cfg("embed.word_threshold", 0.5))):
+                        add("near", c)
+            else:
+                for c in cards:
+                    if B.word_hit(c, grams):
+                        add("near", c)
+                        if len(hits) >= 2:
+                            break
+        return view, cards, hits
 
     async def inject(self, event: Turn, req: Request):
         from kaju_core.infra.embed import turn_scope
@@ -1306,15 +1333,15 @@ class LearnMind:
             if picked:
                 req.system_prompt = (req.system_prompt or "") + "\n\n" + LS.note(picked)
                 self.log.info("kaju_learn: 给她看了以前的教训：" + "；".join(f"#{x['id']} {x['lesson'][:20]}" for x in picked))
-        if not self._cfg("use.enable", True) or not B.live(self.book):
+        if not self._cfg("use.enable", True):
             return
         docs = [d for d in (event.get_extra("kaju_docs_read") or []) if isinstance(d, dict)]
         docs_text = " ".join(f"{d.get('name', '')} {str(d.get('content', ''))[:1500]}" for d in docs)
         now = time.time()
         with turn_scope(event):
-            hits = await self._hits(text[:400], docs_text, now)
+            view, cards, hits = await self._hits(event, text[:400], docs_text, now)
         if not hits and ASK_LEARNED.search(text):  # "最近学到啥新东西了"：说不出名字，给她看最近学到的几样
-            recent = sorted((c for c in B.live(self.book) if B.visible(c, now, self._half()) and c.get("what")),
+            recent = sorted((c for c in cards if c.get("what")),
                             key=lambda c: -float(c["t0"]))[:5]
             if recent:
                 req.system_prompt = (req.system_prompt or "") + "\n\n" + RECENT_NOTE + "\n" + "\n".join(
@@ -1326,9 +1353,9 @@ class LearnMind:
         if not hits:
             return
         here = self._chat(event)
-        lines = [B.note_line(self.book, c, now, here, self._half())
+        lines = [B.note_line(view, c, now, here, self._half())
                  + ("（这次在看的东西里也有它）" if why == "doc" else "") for why, c in hits]
-        wonders = [w for w in self.book.get("wonders", []) if any(w.get("about") == c["id"] for _, c in hits)]
+        wonders = [w for w in view.get("wonders", []) if any(w.get("about") == c["id"] for _, c in hits)]
         if wonders:
             lines.append(f"- 你一直想弄明白：{wonders[0]['q']}（正好聊到了，可以顺口问问对方）")
         req.system_prompt = (req.system_prompt or "") + "\n\n" + B.NOTE_HEAD + "\n" + "\n".join(lines)
@@ -1547,27 +1574,29 @@ class LearnMind:
         now = time.time()
         here = self._chat(event)
         q = str(keyword or "").strip()
-        cards = [c for c in B.live(self.book) if B.visible(c, now, self._half())]
+        from kaju_core.infra.embed import turn_scope
+
+        with turn_scope(event):
+            view, cards, found = await self._hits(event, q, "", now, manual=True)
         if not cards:
             return "你还没攒下什么知道的东西。老实说不太清楚，可以好奇地问问对方。"
         if not q:
             recent = sorted(cards, key=lambda c: -c["t0"])[:8]
             lines = [f"- {c['name']}（{c['kind']}，{B.LEVELS[B.level(c)]}）：{c.get('what') or '只听说过'}" for c in recent]
-            aha = [d["aha"][0] for d in self.book.get("digests", [])[-5:] if d.get("aha")]
-            wonders = [w["q"] for w in self.book.get("wonders", [])]
+            aha = [d["aha"][0] for d in view.get("digests", [])[-5:] if d.get("aha")]
+            wonders = [w["q"] for w in view.get("wonders", [])]
             return ("你最近学到的：\n" + "\n".join(lines)
                     + (f"\n你想明白过：{aha[-1]}" if aha else "")
                     + (f"\n你还想弄明白：{'；'.join(wonders[:3])}" if wonders else "")
                     + "\n用自己的话挑一两样说，别念清单。")
-        hits = [c for c in cards if B.mentioned(c, q) or any(q.lower() in x.lower() for x in B.names_of(c))]
-        if not hits:
-            hits = [c for _, c in await self._similar(q, 3, float(self._cfg("embed.known_threshold", 0.55)))]
+        hits = [c for _, c in found]
         if not hits:
             return f"你不知道「{q}」。老实说没听过，可以好奇地问问，或者上网查一查。"
-        for c in hits[:3]:
-            c["last_used"] = now
-        self._dirty = True
-        return "你知道的：\n" + B.recall_text(self.book, hits[:3], now, here) + "\n用自己的话说，没写到的别编。"
+        for c in hits:
+            if original := B.get_live_exact(self.book, c["id"]):
+                original["last_used"] = now
+                self._dirty = True
+        return "你知道的：\n" + B.recall_text(view, hits, now, here) + "\n用自己的话说，没写到的别编。"
 
     async def reading_pace(self, event: Turn, action: str, title: str = ""):
         """改你读那本长书的节奏。对方让你读快点、一口气读完、先停一下、接着读、不读了时用（你在读的书在【你正在读的】里）。

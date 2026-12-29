@@ -160,7 +160,8 @@ class GroupPeek(Star):
                 self._captions.pop(next(iter(self._captions)))
         return text
 
-    async def _history(self, bot, group: dict, self_id: str, count: int, hours: float, caption_n: int) -> str:
+    async def _history(self, bot, group: dict, self_id: str, count: int, hours: float, caption_n: int,
+                       *, focus: str = "", speakers: set | None = None) -> str:
         try:
             data = self._data(
                 await bot.call_action("get_group_msg_history", group_id=int(group["id"]), count=count)
@@ -178,6 +179,21 @@ class GroupPeek(Star):
         quiet = not recent
         if quiet:
             recent = msgs[-5:]
+
+        if focus:
+            matches = [m for m in recent if any(
+                seg.get("type") == "text" and focus in str((seg.get("data") or {}).get("text", "")).casefold()
+                for seg in m.get("message") or []
+            )]
+            if not matches:
+                if speakers is not None:
+                    for m in recent:
+                        sender = m.get("sender") or {}
+                        name = sender.get("card") or sender.get("nickname") or ""
+                        if len(name) >= 2:
+                            speakers.add(name)
+                return ""
+            recent = matches
 
         names: dict[str, str] = {}
         for m in msgs:
@@ -458,6 +474,11 @@ class GroupPeek(Star):
                         target = [g]
                         break
             if len(target) == 1:
+                topic = event.get_extra("kaju_previous_topic") or ""
+                diary = event.get_extra("kaju_visible_diary") or ""
+                if topic not in diary.casefold() or re.search(r"[A-Za-z]{3,}", msg):
+                    topic = ""
+                unrelated = set()
                 log = await self._history(
                     bot,
                     target[0],
@@ -465,9 +486,13 @@ class GroupPeek(Star):
                     int(self._cfg("auto_count", 30)),
                     float(self._cfg("max_hours", 12)),
                     int(self._cfg("auto_caption_images", 2)),
+                    focus=topic, speakers=unrelated,
                 )
-                note.append("- 对方好像在问群里的事，系统已经替你看了一眼：")
-                note.append(log)
-                note.append("- 不够的话还可以再用 peek_group_chat 多看一些。")
-                logger.info(f"group_peek: auto-injected {target[0]['id']} for {event.get_sender_id()}")
+                if log:
+                    note.append("- 对方好像在问群里的事，系统已经替你看了一眼：")
+                    note.append(log)
+                    note.append("- 不够的话还可以再用 peek_group_chat 多看一些。")
+                    logger.info(f"group_peek: auto-injected {target[0]['id']} for {event.get_sender_id()}")
+                elif topic:
+                    event.set_extra("kaju_topic_mismatch", (topic, unrelated))
         req.system_prompt = (req.system_prompt or "") + "\n".join(note)
