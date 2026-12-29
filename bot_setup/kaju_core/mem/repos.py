@@ -213,6 +213,12 @@ class SearchIndexRepo:
         blob, dim = pack_f16(vector)
         ts = time.time() if now is None else float(now)
         with self.db.transaction() as conn:
+            # A correction can commit during asynchronous embedding.
+            if owner_type in ("memory", "relation"):
+                table = "memories" if owner_type == "memory" else "relations"
+                if not conn.execute(f"SELECT 1 FROM {table} WHERE id=? AND status IN ('active','faded')"
+                                    " AND superseded_by=''", (owner_id,)).fetchone():
+                    return
             conn.execute(
                 """
                 INSERT INTO vectors(owner_type, owner_id, model, dim, dtype, vec, text_hash, updated_at)
@@ -330,6 +336,12 @@ class MemoryRepo:
         e_ts = c_ts if not event_ts else float(event_ts)
 
         with self.db.transaction() as conn:
+            # Replaying an import must not reactivate an old decision or strip verified sources.
+            if conn.execute("""SELECT 1 FROM memories WHERE id=? AND (superseded_by<>''
+                    OR status IN ('disputed','superseded','deleted','forgotten')
+                    OR (? AND json_array_length(evidence_json)>0))""",
+                    (mid, not evidence and status in ("active", "faded"))).fetchone():
+                return mid
             tomb = conn.execute(
                 "SELECT 1 FROM tombstones WHERE target_type = 'memory' AND target_id = ?",
                 (mid,),
@@ -374,10 +386,10 @@ class MemoryRepo:
                     source_ref, _jdump(evidence or []), _jdump(meta or {}), e_ts, c_ts, u_ts,
                 ),
             )
-        fts_text = f"{summary}\n{content}".strip() if summary else content
-        self.index.upsert_fts(
-            "memory", mid, fts_text, chat_id=chat_id, privacy_scope=privacy_scope, status=status
-        )
+            fts_text = f"{summary}\n{content}".strip() if summary else content
+            self.index.upsert_fts(
+                "memory", mid, fts_text, chat_id=chat_id, privacy_scope=privacy_scope, status=status
+            )
         return mid
 
     def upsert_relation(
@@ -411,7 +423,7 @@ class MemoryRepo:
                     privacy_scope = intersect_scopes([privacy_scope, parent["privacy_scope"]])
                     if not chat_id:
                         chat_id = parent["chat_id"]
-                    if parent["status"] in ("deleted", "quarantined", "superseded"):
+                    if parent["status"] not in ("active", "faded") and status == "active":
                         status = parent["status"]
             if privacy_scope == "quarantined" and status == "active":
                 status = "quarantined"
@@ -445,10 +457,10 @@ class MemoryRepo:
                     float(confidence), status, superseded_by, _jdump(meta or {}), c_ts, u_ts,
                 ),
             )
-        rel_text = f"{subject} {predicate} {obj}".strip()
-        self.index.upsert_fts(
-            "relation", rel_id, rel_text, chat_id=chat_id, privacy_scope=privacy_scope, status=status
-        )
+            rel_text = f"{subject} {predicate} {obj}".strip()
+            self.index.upsert_fts(
+                "relation", rel_id, rel_text, chat_id=chat_id, privacy_scope=privacy_scope, status=status
+            )
         return rel_id
 
     def get(self, mem_id: str) -> dict | None:
@@ -489,6 +501,10 @@ class MemoryRepo:
         owner_qq: str | None = None,
         evidence: list | None = None,
         status: str = "active",
+        event_ts: float | None = None,
+        changed: bool = False,
+        replacement_id: str = "",
+        meta: dict | None = None,
     ) -> str:
         """Replace a memory via an audited supersession chain (never blind-delete without evidence)."""
         if not evidence_text or not evidence_text.strip():
@@ -499,8 +515,18 @@ class MemoryRepo:
                 raise KeyError(f"memory not found: {old_id}")
             if old["superseded_by"] or old["status"] not in ("active", "faded", "disputed"):
                 raise ValueError("cannot correct an inactive or already superseded memory")
+            when = old["event_ts"] if event_ts is None else event_ts
+            if changed and (when <= old["event_ts"] or old["status"] == "disputed"):
+                raise ValueError("a real change requires a later effective time and a confirmed predecessor")
+            if replacement_id:
+                target = self.get(replacement_id)
+                if (not target or replacement_id == old_id or target["status"] != "active"
+                        or any(old[key] != target[key] for key in
+                               ("platform", "chat_id", "privacy_scope", "owner_qq", "kind", "is_subjective"))
+                        or target["content"] != new_content or (changed and target["event_ts"] != when)):
+                    raise ValueError("invalid replacement target")
             unchanged = new_content == old["content"]
-            new_id = self.upsert(
+            new_id = replacement_id or self.upsert(
                 kind=old["kind"],
                 content=new_content,
                 summary=old["summary"] if unchanged else "",
@@ -511,16 +537,20 @@ class MemoryRepo:
                 is_subjective=bool(old["is_subjective"]),
                 importance=old["importance"],
                 retention=max(0.8, float(old["retention"])),
+                uses=0 if changed else old["uses"],
+                last_used=0 if changed else old["last_used"],
                 status=status,
                 source_ref=f"supersedes:{old_id}",
                 evidence=evidence or [{"msg_id": evidence_msg_id, "text": evidence_text[:300], "reason": reason}],
-                meta={**old["meta"], "supersedes": old_id},
-                event_ts=old["event_ts"],
+                meta={**(old["meta"] if meta is None else meta), "supersedes": old_id},
+                event_ts=when,
             )
             now = time.time()
             conn.execute(
-                "UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?",
-                (new_id, now, old_id),
+                """UPDATE memories SET status='superseded', superseded_by=?, updated_at=?,
+                   meta_json=CASE WHEN ? THEN json_set(meta_json, '$.valid_until', ?) ELSE meta_json END
+                   WHERE id=?""",
+                (new_id, now, changed, when, old_id),
             )
             conn.execute(
                 """
@@ -538,7 +568,7 @@ class MemoryRepo:
                 """,
                 (old_id, new_id, reason, evidence_text[:500], evidence_msg_id, actor, now),
             )
-            if unchanged and status in ("active", "faded"):
+            if unchanged and not replacement_id and status in ("active", "faded"):
                 conn.execute(
                     "UPDATE vectors SET owner_id = ? WHERE owner_type = 'memory' AND owner_id = ?",
                     (new_id, old_id),
@@ -548,26 +578,36 @@ class MemoryRepo:
                 self.index.delete_index("relation", row["id"])
         return new_id
 
-    def forget(self, mem_id: str, *, reason: str = "decay", actor: str = "system") -> bool:
-        """Soft-forget: lowers retention and hides from retrieval without hard deletion."""
+    def withdraw(self, mem_id: str, *, reason: str, actor: str, disputed: bool = False,
+                 evidence_msg_id: str = "", evidence_text: str = "") -> bool:
+        """Hide a claim and its dependent indexes in the same audited transaction."""
         now = time.time()
+        status = "disputed" if disputed else "forgotten"
         with self.db.transaction() as conn:
             cur = conn.execute(
-                "UPDATE memories SET status = 'forgotten', retention = 0.05, updated_at = ? WHERE id = ? AND status != 'deleted'",
-                (now, mem_id),
+                """UPDATE memories SET status=?, retention=CASE WHEN ? THEN retention ELSE 0.05 END,
+                   updated_at=? WHERE id=? AND status IN ('active','faded') AND superseded_by=''""",
+                (status, disputed, now, mem_id),
             )
             if cur.rowcount == 0:
                 return False
             conn.execute(
                 """
                 INSERT INTO memory_corrections(
-                    target_type, target_id, action, reason, actor, created_at
-                ) VALUES ('memory', ?, 'forget', ?, ?, ?)
+                    target_type, target_id, action, reason, actor, created_at, evidence_msg_id, evidence_text
+                ) VALUES ('memory', ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (mem_id, reason, actor, now),
+                (mem_id, "dispute" if disputed else "forget", reason, actor, now, evidence_msg_id, evidence_text[:500]),
             )
-        self.index.delete_index("memory", mem_id)
+            self.index.delete_index("memory", mem_id)
+            for r in conn.execute("SELECT id FROM relations WHERE memory_id=? AND status='active'", (mem_id,)):
+                self.index.delete_index("relation", r["id"])
+            conn.execute("UPDATE relations SET status=?, updated_at=? WHERE memory_id=? AND status='active'",
+                         (status, now, mem_id))
         return True
+
+    def forget(self, mem_id: str, *, reason: str = "decay", actor: str = "system") -> bool:
+        return self.withdraw(mem_id, reason=reason, actor=actor)
 
     def hard_delete(self, target_type: str, target_id: str, *, reason: str, actor: str = "owner") -> dict:
         """Hard delete with durable tombstone and propagation to derived relations & profiles."""
@@ -1060,6 +1100,8 @@ class OpsRepo:
                     what=excluded.what, quote=excluded.quote, due_date=excluded.due_date,
                     importance=excluded.importance, status=excluded.status, result=excluded.result,
                     meta_json=excluded.meta_json, updated_at=excluded.updated_at
+                WHERE excluded.updated_at >= open_loops.updated_at
+                  AND (open_loops.status='open' OR excluded.status<>'open')
                 """,
                 (
                     loop_id, chat_id, privacy_scope, str(person_id), person_name, what, quote,

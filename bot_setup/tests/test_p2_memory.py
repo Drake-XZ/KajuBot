@@ -327,6 +327,11 @@ class TestP2UnifiedMemory(unittest.IsolatedAsyncioTestCase):
         (self_dir / "kaju_learn").mkdir(parents=True)
         (self_dir / "kaju_learn" / "book.json").write_text(json.dumps({"book": {"items": {"k1": {"name": "蓝鲸", "what": "海洋生物", "facts": ["很大"]}}}}), encoding="utf-8")
         (self_dir / "kaju_life").mkdir(parents=True)
+        log = self_dir / "kaju_life" / "log"
+        log.mkdir()
+        (log / "2026-12-31.jsonl").write_text("\n".join(json.dumps(
+            {"c": "p111", "u": "111", "x": "跨年", **row}
+        ) for row in [{"t": "23:55"}, {"t": "00:10"}, {"t": "00:10", "ts": 42}]), encoding="utf-8")
         (self_dir / "kaju_life" / "index.json").write_text(json.dumps({"diary": {"2026-12-26": {"full": "私聊日记", "public": "公开日记", "brief": "开心"}}}), encoding="utf-8")
         (self_dir / "kaju_life" / "self_facts.json").write_text(json.dumps([{"fact": "佳树是初三女生", "kind": "身份"}]), encoding="utf-8")
 
@@ -336,9 +341,23 @@ class TestP2UnifiedMemory(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rep["reconciled"])
         self.assertEqual(rep["quarantined_paragraphs"], 1)
         mstore = UnifiedMemoryStore(out_db)
+        self.addCleanup(mstore.close)
         self.assertEqual(mstore.memories.get("p_quar")["status"], "quarantined")
         self.assertTrue(mstore.memories.get("p_inner")["is_subjective"])
         self.assertEqual(mstore.memories.get("p_inner")["privacy_scope"], "private_owner")
+        raw = [r for r in mstore.raw.since_id(0) if r["source_key"].startswith("life:")]
+        self.assertEqual(raw[1]["ts"] - raw[0]["ts"], 15 * 60)
+        self.assertEqual(raw[2]["ts"], 42)
+        mstore.memories.forget("ks:1")
+        mstore.ops.upsert_loop(loop_id="loop:1", chat_id="p111", person_id="111", what="等快递",
+                               privacy_scope="private_owner", status="closed")
+        mstore.close()
+        with patch("kaju_core.env.astrbot_data_dir", return_value=root / "none"):
+            migrate_all(root=root, db_path=out_db)
+        mstore = UnifiedMemoryStore(out_db)
+        self.addCleanup(mstore.close)
+        self.assertEqual(mstore.memories.get("ks:1")["status"], "forgotten")
+        self.assertEqual(mstore.db._conn.execute("SELECT status FROM open_loops WHERE id='loop:1'").fetchone()[0], "closed")
         mstore.close()
 
         # Shadow eval reports 0 privacy violations

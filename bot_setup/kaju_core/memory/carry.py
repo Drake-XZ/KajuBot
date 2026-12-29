@@ -69,14 +69,15 @@ _FOLLOW = re.compile(
     r"多久|之前|哪个|你|她|他|我|刚刚|刚才|说的|说过|是|不是|没|别|乱|再|好好|仔细|想想|想一想|想一下|想|"
     r"记岔|搞混|记反|说反|来着|真的|真|有|吗|呢|啊|呀|么|嘛|吧|了|就|在|的|能|看|一下|给我|把|出来|找到|"
     r"翻翻|怎么|知道|哪|谁|啥|什么|时候|里|儿|来|自|句话|句|条|段|说|过|讲|确定|依据|证据|出处|原文|原话|"
-    r"来源|可信|消息|记录|聊天|记得|记错|截图|群|发|时间|还|可以|瞎编|编的|靠谱|属实|确认|核实|[？?！!。，,~～\s])+"
+    r"来源|可信|消息|记录|聊天|记得|记错|截图|群|发|时间|还|可以|瞎编|编的|靠谱|属实|确认|核实|现在|后来|当时|以前|做|改成|[？?！!。，,~～\s])+"
 )
 _SOURCE = re.compile(r"谁|哪|来源|原[文话句]|凭什么|听说|有没有|出处|依据|证据|确定|真|可信|什么时候|说过|"
                      r"记录|记错|记岔|搞混|记反|说反|再想|想想|不是我|我没说|编|靠谱|属实|核实|确认|怎么知道")
 
 
 def is_followup(text: str) -> bool:
-    return len(text) <= 24 and bool(_SOURCE.search(text) and _FOLLOW.fullmatch(text))
+    return len(text) <= 24 and bool(_FOLLOW.fullmatch(text) and (
+        _SOURCE.search(text) or re.search(r"(?:现在|后来|以前|当时)(?:呢|怎么样|改成什么)", text)))
 
 
 def decide_carry(frame, *, session, sender, text, others=0, quoted=False):

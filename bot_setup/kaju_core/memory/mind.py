@@ -401,8 +401,7 @@ class MemoryMind:
         before = "\n".join(rater.fmt_line(r, labels=labels) for r in self._state["tail"].get(chat, [])[-8:]) or "（无）"
         lines = "\n".join(rater.fmt_line(r, i + 1, labels) for i, r in enumerate(batch))
         qqs = {str(r.get("u")) for r in batch if r.get("u") not in (None, "", "self")}
-        known = [k for k in self._state["keepsakes"] if self._active(k, batch[-1]["ts"]) and k["qq"] in qqs
-                 and k["chat"] == chat]
+        known = [k for k in self._current_items("keepsakes", chat, qqs) if self._active(k, batch[-1]["ts"])]
         known_text = "\n".join(f"{k['id'][:6]}: {self._who(k['qq'], k.get('name', ''))} - {k['memory']}" for k in known[-20:]) or "（无）"
         data = rater.parse_json(await self._slot_ask(  # 11-20：走“记忆”那一格（原来走主模型）
             rater.KEEP_SYSTEM, rater.KEEP_PROMPT.format(before=before, lines=lines, scale=rater.SCALE, known=known_text),
@@ -922,7 +921,7 @@ class MemoryMind:
             if not any(r.get("u") == "self" for r in batch) and not any("佳树" in str(r.get("x", "")) for r in others):
                 return 0
         qqs = {str(r.get("u")) for r in others}
-        known = [lp for lp in self._state["loops"] if any(loops.visible(lp, q, chat) for q in qqs)]
+        known = [lp for lp in self._current_items("loops", chat, qqs) if loops.visible(lp, lp["qq"], chat)]
         labels = self.labels()
         at = float(batch[-1].get("ts") or now)
         today = self._today(at)
@@ -1093,11 +1092,29 @@ class MemoryMind:
         if swapped:
             self.log.info("memory_weight: 人物画像换成印象：" + "、".join(names.get(q, q) for q in swapped))
 
+    def _current_items(self, section, chat, senders):
+        """A retired import cannot be offered again by a transitional plugin."""
+        items = [r for r in self._state[section] if r.get("chat") == chat and r.get("qq") in senders]
+        bridge = parts.get("kaju_bridge")
+        if not items or not bridge:
+            return items
+        with bridge.memory_store.db.readonly() as conn:
+            if section == "loops":
+                rows = conn.execute("""SELECT substr(id,6) FROM open_loops
+                    WHERE chat_id=? AND id LIKE 'loop:%' AND status<>'open'""", (chat,))
+            else:
+                rows = conn.execute("""SELECT substr(id,4) FROM memories WHERE platform='qq'
+                    AND chat_id=? AND id LIKE 'ks:%' AND (status NOT IN ('active','faded') OR superseded_by<>'')""",
+                    (chat,))
+            retired = {row[0] for row in rows}
+        return [item for item in items if item["id"] not in retired]
+
     def loops_for(self, event: Turn, now: float | None = None) -> list[dict]:
         now = now or time.time()
         text = (event.get_message_str() if hasattr(event, "get_message_str") else event.message_str) or ""
+        sid, chat = str(event.get_sender_id() or ""), self._chat(event)
         return loops.pick(
-            self._state["loops"], str(event.get_sender_id() or ""), self._chat(event), weigh.keywords(text),
+            self._current_items("loops", chat, {sid}), sid, chat, weigh.keywords(text),
             lambda lp: weigh.keywords(lp["what"]), now, self._today(now),
             max_n=int(self._cfg("loops.max_inject", 3)), near_days=int(self._cfg("loops.near_days", 2)),
             high=float(self._cfg("loops.high_priority", 15.0)), cooldown_h=float(self._cfg("loops.cooldown_hours", 6)),
@@ -1128,8 +1145,7 @@ class MemoryMind:
         now = now or time.time()
         sid, chat = str(event.get_sender_id() or ""), self._chat(event)
         table = self._half_life()
-        items = [k for k in self._state["keepsakes"]
-                 if self._active(k, now) and k["qq"] == sid and k["chat"] == chat]
+        items = [k for k in self._current_items("keepsakes", chat, {sid}) if self._active(k, now)]
         items.sort(key=lambda k: (-k["g"], -weigh.retention(k, now, table)))
         return items[: int(self._cfg("keepsake.max_inject", 4))]
 

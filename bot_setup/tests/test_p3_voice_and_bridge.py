@@ -1,5 +1,6 @@
 """P3 & P3b regression tests: voice pipeline simplification, 4-part prompts, prefix cache, bridge & compat."""
 
+import datetime as dt
 import json
 import os
 import sys
@@ -30,6 +31,7 @@ from kaju_core.conversation import (  # noqa: E402
     TurnContext,
 )
 from kaju_core.heart.mind import HeartMind  # noqa: E402
+from kaju_core.memory.mind import MemoryMind  # noqa: E402
 from kaju_core.voice import brain, gate, guard, meme, prompts  # noqa: E402
 from kaju_core.voice.mind import StyleMind  # noqa: E402
 from kaju.main import KajuBridge  # noqa: E402
@@ -338,6 +340,31 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
         finally:
             await bridge.terminate()
 
+    async def test_retired_imports_do_not_reappear_through_legacy_hooks(self):
+        bridge = KajuBridge(Context(), {
+            "memory_db_path": str(self.tmp / "legacy.db"),
+            "ledger_path": str(self.tmp / "jobs.json"),
+            "meme_dir": str(self.tmp / "empty"),
+            "enable_background_extract": False,
+        })
+        self.addAsyncCleanup(bridge.terminate)
+        store = bridge.container.memory_store
+        ev = AstrMessageEvent(sender="7", group="1", text="聚会")
+        mind = object.__new__(MemoryMind)
+        mind.config = {}
+        mind._today = lambda _: dt.date.today()
+        base = dict(qq="7", chat="g1", id="x", created=1, g=2, expires_at=None)
+        mind._state = {"keepsakes": [dict(base, memory="旧记录"), dict(base, id="y", memory="新记录")],
+                       "loops": [dict(base, what="聚会", status="open", kw=["聚会"])]}
+        store.memories.upsert(mem_id="ks:x", kind="keepsake", chat_id="g1", owner_qq="7",
+                              privacy_scope="group", content="旧记录")
+        store.ops.upsert_loop(loop_id="loop:x", chat_id="g1", person_id="7", what="聚会",
+                              privacy_scope="group", status="closed")
+        store.memories.forget("ks:x")
+        self.assertEqual([r["id"] for r in mind.keepsakes_for(ev)], ["y"])
+        self.assertFalse(mind.loops_for(ev))
+        self.assertFalse(mind.loops_for(AstrMessageEvent(sender="7", text="聚会")))
+
     async def test_kaju_bridge_live_memory_tools_isolation_and_heart_ingest(self):
         ctx = Context()
         db_path = self.tmp / "live_cutover.db"
@@ -362,6 +389,7 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
             rec = await bridge.ingest_text(owner_ev, "最喜欢草莓奶油蛋糕", kind="person_fact", importance=3)
             self.assertIn("private_owner", rec)
             self.assertIn("person_fact", rec)
+            self.assertEqual(await bridge.ingest_text(owner_ev, "最喜欢草莓奶油蛋糕", kind="person_fact"), rec)
             other = await bridge.ingest_text(owner_ev, "别人喜欢曲奇", kind="person_fact")
             self.assertNotIn("person_fact", other)
 
@@ -382,6 +410,22 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(req.extra_user_content_parts[0]._no_save)
             self.assertIn("【长期记忆】", req.extra_user_content_parts[0].text)
             self.assertIn("草莓奶油蛋糕", req.extra_user_content_parts[0].text)
+
+            store = bridge.container.memory_store
+            mid = owner_ev.get_extra("kaju_mem_hits")[0]
+            owner_ev.set_result(SimpleNamespace(chain=["草莓奶油蛋糕"]))
+            await bridge.credit_recalled(owner_ev)
+            self.assertEqual(store.memories.get(mid)["uses"], 0)
+            check = AstrMessageEvent(sender=owner_ev.get_sender_id(), text="谁最喜欢草莓奶油蛋糕？")
+            await bridge.search_memory(check, check.message_str)
+            self.assertIn("草莓奶油蛋糕", check.get_extra("kaju_memory_check"))
+            self.assertNotIn("心里话", check.get_extra("kaju_memory_check"))
+            check.set_extra("kaju_mem_hits", [mid])
+            check.message_str = "喜欢什么？"
+            check.set_result(SimpleNamespace(chain=[SimpleNamespace(text="草莓奶油蛋糕")]))
+            await bridge.credit_recalled(check)
+            await bridge.credit_recalled(check)
+            self.assertEqual(store.memories.get(mid)["uses"], 1)
 
             empty = AstrMessageEvent(text="")
             header = "[发言人：测试，QQ 111111111] "
@@ -412,6 +456,17 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bridge.container.memory_store.raw.count(), 2)
             bridge._seed_extract_watermark()
             self.assertEqual(bridge.container.memory_store.ops.get_watermark("batch_extract")[0], 2)
+
+            reminder = AstrMessageEvent(sender=owner_ev.get_sender_id(), text="明天提醒我交电费")
+            await bridge.capture_incoming(reminder)
+            await bridge.ingest_text(reminder, "明天提醒交电费", kind="keepsake")
+            await bridge.ingest_text(reminder, "办理健身卡", kind="keepsake")
+            records = store.db._conn.execute("SELECT id FROM memories WHERE kind='keepsake' AND status='active'").fetchall()
+            self.assertEqual(len(records), 1)
+            record = store.memories.get(records[0][0])
+            self.assertEqual(record["evidence"][0]["msg_ids"], [reminder.get_extra("kaju_raw_id")])
+            self.assertGreater(record["meta"]["expires_at"], record["event_ts"])
+            self.assertLess(record["meta"]["expires_at"] - record["event_ts"], 4 * 86400)
 
             # 5. HeartMind routes inner_voice directly to KajuBridge without legacy memorix!
             heart = HeartMind(AstrBody(ctx, SimpleNamespace(info=lambda *a: None, warning=lambda *a: None, debug=lambda *a: None)), {"inner": {"store_memorix": True}})

@@ -15,6 +15,7 @@ from typing import Any
 
 from kaju_core import env as kaju_env
 from kaju_core.infra import store as json_store
+from kaju_core.memory.rater import line_time
 
 from .repos import UnifiedMemoryStore
 
@@ -444,6 +445,14 @@ def migrate_all(root: Path | None = None, db_path: Path | None = None) -> dict[s
             continue
         chat_id, pscope = _classify_chat(ks.get("chat", ""), owner_qq)
         kid = f"ks:{ks.get('id', ks_n)}"
+        if pscope == "quarantined":
+            status = "quarantined"
+        elif ks.get("removed") or ks.get("retired"):
+            status = "forgotten"
+        elif ks.get("superseded"):
+            status = "superseded"
+        else:
+            status = "active"
         store.memories.upsert(
             mem_id=kid,
             kind="keepsake",
@@ -455,7 +464,8 @@ def migrate_all(root: Path | None = None, db_path: Path | None = None) -> dict[s
             importance=_int(ks.get("g"), 2),
             uses=_int(ks.get("uses"), 0),
             last_used=_float(ks.get("last_used"), 0.0),
-            status="forgotten" if ks.get("retired") else ("quarantined" if pscope == "quarantined" else "active"),
+            status=status,
+            superseded_by=f"ks:{ks['superseded_by']}" if status == "superseded" and ks.get("superseded_by") else "",
             source_ref="memory_weight:keepsake",
             meta={k: v for k, v in ks.items() if k not in ("memory", "quote")},
             event_ts=_float(ks.get("created"), now),
@@ -505,7 +515,7 @@ def migrate_all(root: Path | None = None, db_path: Path | None = None) -> dict[s
             quote=str(lp.get("quote") or ""),
             due_date=str(lp.get("date") or lp.get("when") or ""),
             importance=_int(lp.get("imp"), 1),
-            status="closed" if lp.get("closed") or lp.get("status") == "closed" else "open",
+            status="closed" if lp.get("closed") or lp.get("status") in ("closed", "stale", "drop", "done") else "open",
             result=str(lp.get("result") or ""),
             meta={k: v for k, v in lp.items() if k in ("kw", "care", "history", "shown")},
             created_at=_float(lp.get("created"), now),
@@ -724,6 +734,8 @@ def migrate_all(root: Path | None = None, db_path: Path | None = None) -> dict[s
     caps_dir = self_dir / "kaju_life" / "log_caps"
     life_msgs_n = 0
     if log_dir.exists():
+        life_cfg = _read_json(kaju_env.astrbot_data_dir() / "config" / "astrbot_plugin_kaju_life_config.json", {})
+        start_hour = _int(life_cfg.get("day_start_hour"), 5)
         for lf in sorted(log_dir.glob("*.jsonl")):
             day = lf.stem
             day_caps: dict[Any, list[str]] = {}
@@ -748,7 +760,10 @@ def migrate_all(root: Path | None = None, db_path: Path | None = None) -> dict[s
                 chat_id, pscope = _classify_chat(row.get("c", ""), owner_qq)
                 u = str(row.get("u") or "")
                 role = "assistant" if u == "self" else "user"
-                ts = float(row.get("ts") or _parse_ts(f"{day} {row.get('t', '12:00')}:00", now))
+                try:
+                    ts = float(row.get("ts") or line_time(day, row.get("t", "12:00"), start_hour, _SH))
+                except (TypeError, ValueError):
+                    ts = _parse_ts(day, now)
                 store.raw.append(
                     source_key=f"life:{day}:{lno}",
                     platform="qq",

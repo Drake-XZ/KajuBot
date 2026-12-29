@@ -15,17 +15,19 @@ def sender_ref(row: dict) -> str:
     return "u_" + hashlib.blake2s(key.encode(), digest_size=8).hexdigest()
 
 
-def _supports(text: str, fact: str, name: str, *, literal: bool) -> bool:
-    """A topic match alone is insufficient. Require a self-report with matching details."""
-    if re.search(r'[?？吗“「『"]|听说|据说|转发|引用', text):
+_CLAUSES = re.compile(r"[,，。;；\n]+")
+_INDIRECT = re.compile(
+    r'[?？吗“「『"]|听说|据说|转发|引用|如果|假如|要是|假设|打算|计划|准备|想要|可能|好像|也许|'
+    r'我[^,，。;；\n]{0,8}(?:看见|看到|听见|听到|听.{1,4}说|发现|觉得|以为|猜|问|帮|替|让)|'
+    r'[他她你]|我(?:的)?(?:朋友|同学|同事|家人|爸|妈|哥|姐|弟|妹|室友|老师)'
+)
+_NEGATED = re.compile(r"不|没|并非|从未")
+_QUALIFIED = re.compile(r"以前|曾经|过去|临时|暂时|原来")
+
+
+def _matches(text: str, claim: str) -> bool:
+    if bool(_NEGATED.search(claim)) != bool(_NEGATED.search(text)):
         return False
-    if re.search(r"[他她你]|我(?:的)?(?:朋友|同学|同事|家人)", text + fact):
-        return False
-    claim = fact.removeprefix(name).removeprefix("我").strip(" ，。:：")
-    if not claim or bool(re.search(r"[不没无未]", claim)) != bool(re.search(r"[不没无未]", text)):
-        return False
-    if "我" not in text and not (name and text.startswith(name)):
-        return literal and claim == text.strip(" ，。:：")
     if claim in text:
         return True
     # Do not infer an object from a shared verb ("选了海豚" and "选了海豹").
@@ -36,8 +38,31 @@ def _supports(text: str, fact: str, name: str, *, literal: bool) -> bool:
     )
 
 
+def _supports(text: str, fact: str, name: str, *, literal: bool) -> bool:
+    """Negation is clause-local. A reported actor is not necessarily the sender."""
+    claim = fact.removeprefix(name).removeprefix("我").strip(" ，。:：")
+    if not claim or _INDIRECT.search(text) or _INDIRECT.search(fact):
+        return False
+    anchored = False
+    for clause in _CLAUSES.split(text.strip()):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if _QUALIFIED.search(clause) and not _QUALIFIED.search(claim):
+            continue
+        own = clause.startswith(("我", "本人")) or bool(name and clause.startswith(name))
+        if own or (anchored and clause.startswith(("现在", "目前", "改成", "搬到", "已经", "还", "而是"))):
+            if _matches(clause, claim):
+                return True
+        if literal and clause == claim:
+            return True
+        anchored = own
+    # An expressed opinion about a topic is not evidence of having performed an action.
+    return "我" in text and claim.startswith("关注") and _matches(text, claim)
+
+
 def source_for(
-    rows: list[dict], who: str, *, fact: str = "", quote: str = "", legacy: bool = False,
+    rows: list[dict], who: str, *, fact: str = "", quote: str = "", task: str = "", legacy: bool = False,
 ) -> dict | None:
     """Find one unambiguous source per assertion. Never bridge different speakers."""
     if not who:
@@ -51,21 +76,28 @@ def source_for(
                 refs.add(row["chat_id"])
         if who in refs:
             candidates.append(row)
-    if len({r["sender_id"] for r in candidates}) != 1:
+    if len({(r["platform"], r["chat_id"], r["scope"], r["sender_id"]) for r in candidates}) != 1:
         return None
     sender = candidates[0]["sender_id"]
     if not sender or any(r["role"] != "user" for r in candidates):
         return None
     if quote:
         candidates = [r for r in candidates if quote in r["content"]]
+    others = {r["sender_name"] for r in rows if r["sender_id"] != sender and r["sender_name"]}
+    if task:
+        candidates = [
+            r for r in candidates
+            if not re.search(r"[?？吗]|听说|据说|我记得|[他她]要|我(?:的)?(?:朋友|同学|同事|室友|老师)", r["content"])
+            and not any(name in r["content"] or name in task for name in others)
+            and SequenceMatcher(None, task, r["content"], autojunk=False).find_longest_match().size >= 2
+        ]
     if not fact:
         return candidates[0] if len(candidates) == 1 else None
 
-    others = {r["sender_name"] for r in rows if r["sender_id"] != sender and r["sender_name"]}
     if any(name in fact for name in others):
         return None
     candidates = [r for r in candidates if not any(name in r["content"] for name in others)]
-    parts = [fact] if legacy else re.split(r"[,，。;；\n]+", fact.strip(" ,，。;；\n"))
+    parts = [fact] if legacy else _CLAUSES.split(fact.strip(" ,，。;；\n"))
     ids = set()
     for part in parts:
         hits = [r for r in candidates if _supports(r["content"], part, r["sender_name"], literal=bool(ids))]

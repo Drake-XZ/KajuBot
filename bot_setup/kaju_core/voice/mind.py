@@ -1105,11 +1105,11 @@ class StyleMind:
         except (TypeError, ValueError):
             return 2
 
-    async def _guard(self, said: str, draft: str, new: str, title: str = "", ctx=None) -> tuple[bool, str, bool]:
+    async def _guard(self, said: str, draft: str, new: str, title: str = "", ctx=None, known="") -> tuple[bool, str, bool]:
         """(bad?, why, opener ok?)"""
         if why := rewrite.relative_date_error(draft, new):
             return True, why, True
-        out = await self._ask_checker(rewrite.guard_prompt(said, draft, new, title, ctx), rewrite.GUARD,
+        out = await self._ask_checker(rewrite.guard_prompt(said, draft, new, title, ctx, known=known), rewrite.GUARD,
                                       validate=lambda s: rewrite.guard_bad(s)[1] != "核对结果读不懂")
         return (*rewrite.guard_bad(out), rewrite.guard_opener_ok(out))
 
@@ -1539,6 +1539,10 @@ class StyleMind:
                     check_ctx = [*ctx, *(line for line in latest if line not in ctx)]
                     # 对齐带图注的上下文：Guard 看到与回复器一致的 [图片：...] 与标记前文，消除无图误杀
                     aligned_ctx = voice_guard.align_guard_context(_REPLYER_CTX.get(), check_ctx, limit=12)
+                    evidence = event.get_extra("kaju_memory_check")
+                    check_args = (event.message_str or "", draft, new, title, aligned_ctx)
+                    if evidence:
+                        check_args += (evidence,)
                     if date_error:
                         res = (True, date_error, True)
                     elif guard_mode == "conditional":
@@ -1555,12 +1559,12 @@ class StyleMind:
                                 plan=plan, draft=draft, candidate=new, title=title, kind=kind,
                             )
                             res = (
-                                await self._guard(event.message_str or "", draft, new, title, aligned_ctx)
-                                if risky
+                                await self._guard(*check_args)
+                                if risky or evidence is not None
                                 else (False, "", True)
                             )
                     else:
-                        res = await self._guard(event.message_str or "", draft, new, title, aligned_ctx)
+                        res = await self._guard(*check_args)
                 except Exception as e:  # noqa: BLE001
                     res, errored = (True, f"核对失败 {type(e).__name__}"), True
                 bad, what = res[0], res[1]

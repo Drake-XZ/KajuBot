@@ -11,7 +11,8 @@ from typing import Any
 from kaju_core.infra.json_extract import extract_json
 from kaju_core.slots import generate_slot
 
-from .attribution import evidence_for, sender_ref, source_for
+from .attribution import sender_ref, source_for
+from .facts import due_date, record_fact, record_keepsake
 from .repos import UnifiedMemoryStore
 
 EXTRACTOR_SYSTEM = (
@@ -65,7 +66,8 @@ class BatchExtractor:
         ready = []
         pending = []
         for (platform, chat_id, scope), seg in by_chat.items():
-            if len(seg) < min_segment_messages:
+            idle = seg[-1]["id"] <= last_id and time.time() - seg[-1]["ts"] >= 300
+            if len(seg) < min_segment_messages and not idle:
                 pending.extend(r["id"] for r in seg)
                 continue
             prompt = f"会话: {chat_id} (隐私作用域: {scope})\n聊天记录:\n{_format_segment(seg)}"
@@ -138,24 +140,8 @@ class BatchExtractor:
             src = source_for(seg, str(pf.get("who") or "").strip(), fact=fact)
             if not src:
                 continue
-            fid = "pf_" + hashlib.sha1(f"{chat_id}:{src['id']}:{fact}".encode()).hexdigest()[:14]
-            self.store.memories.upsert(
-                mem_id=fid,
-                kind="person_fact",
-                content=fact,
-                platform=platform,
-                chat_id=chat_id,
-                owner_qq=src["sender_id"],
-                privacy_scope=scope,
-                is_subjective=False,
-                importance=max(2, importance),
-                source_ref=f"batch_extract:{chat_id}",
-                evidence=evidence_for(src),
-                event_ts=src["ts"],
-                created_at=now,
-                updated_at=now,
-            )
-            stats["memories"] += 1
+            if record_fact(self.store, src, fact, importance=max(2, importance)):
+                stats["memories"] += 1
 
         for ks in parsed.get("keepsakes") or []:
             if not isinstance(ks, dict):
@@ -163,47 +149,31 @@ class BatchExtractor:
             mem = str(ks.get("memory") or "").strip()
             quote = str(ks.get("quote") or "").strip()
             src = source_for(seg, str(ks.get("who") or "").strip(), quote=quote)
-            if not mem or not quote or not src:
-                continue
-            kid = "ks_" + hashlib.sha1(f"{chat_id}:{src['sender_id']}:{mem}".encode()).hexdigest()[:14]
-            self.store.memories.upsert(
-                mem_id=kid,
-                kind="keepsake",
-                content=mem,
-                summary=quote[:160],
-                platform=platform,
-                chat_id=chat_id,
-                owner_qq=src["sender_id"],
-                privacy_scope=scope,
-                is_subjective=False,
-                importance=max(2, importance),
-                source_ref=f"batch_extract:{chat_id}",
-                evidence=evidence_for(src, quote),
-                event_ts=src["ts"],
-                created_at=now,
-                updated_at=now,
-            )
-            stats["keepsakes"] += 1
+            if src and record_keepsake(self.store, src, mem, quote=quote, importance=max(2, importance)):
+                stats["keepsakes"] += 1
 
         for lp in parsed.get("open_loops") or []:
             if not isinstance(lp, dict):
                 continue
             what = str(lp.get("what") or "").strip()
-            src = source_for(seg, str(lp.get("who") or "").strip(), quote=str(lp.get("quote") or "").strip())
+            src = source_for(seg, str(lp.get("who") or "").strip(), task=what, quote=str(lp.get("quote") or "").strip())
             if not what or not src:
                 continue
-            lid = "lp_" + hashlib.sha1(f"{chat_id}:{src['sender_id']}:{what}".encode()).hexdigest()[:14]
+            due = due_date(src, str(lp.get("due_date") or ""))
+            key = f"{platform}:{scope}:{chat_id}:{src['sender_id']}:{what}:{due}"
+            lid = "lp_" + hashlib.sha1(key.encode()).hexdigest()[:14]
             self.store.ops.upsert_loop(
                 loop_id=lid,
                 chat_id=chat_id,
                 privacy_scope=scope,
                 person_id=src["sender_id"],
                 person_name=src["sender_name"],
-                meta={"msg_ids": [src["id"]]},
+                meta={"msg_ids": [src["id"]], "platform": platform},
+                quote=src["content"][:200],
                 what=what,
-                due_date=str(lp.get("due_date") or ""),
+                due_date=due,
                 importance=max(1, importance),
-                created_at=now,
+                created_at=src["ts"],
                 updated_at=now,
             )
             stats["loops"] += 1

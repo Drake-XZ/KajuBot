@@ -33,10 +33,12 @@ from kaju_core import parts, paths, people  # noqa: E402
 from kaju_core.actions.ledger import FollowThroughLedger  # noqa: E402
 from kaju_core.infra import default_service  # noqa: E402
 from kaju_core.mem import UnifiedMemoryStore  # noqa: E402
-from kaju_core.mem.attribution import evidence_for, source_for  # noqa: E402
+from kaju_core.mem.attribution import source_for  # noqa: E402
 from kaju_core.mem.extractor import BatchExtractor  # noqa: E402
+from kaju_core.mem.facts import attribute, record_fact, record_keepsake  # noqa: E402
 from kaju_core.mem.search import HybridRetriever, QueryContext, index_missing_vectors, normalize_platform, qualified_chat  # noqa: E402
 from kaju_core.memory.carry import is_followup  # noqa: E402
+from kaju_core.memory import review, weigh  # noqa: E402
 from kaju_core.voice.meme import MemeLibrary  # noqa: E402
 
 PLUGIN_NAME = "astrbot_plugin_kaju"
@@ -349,7 +351,7 @@ class KajuBridge(Star):
         hits = res.get("hits") or []
         if not hits:
             return
-        lines = self._format_memory_lines(hits)
+        lines = self._remember_hits(event, query, hits, res.get("degraded_rerank"))
         if not lines:
             return
         block = (
@@ -363,8 +365,46 @@ class KajuBridge(Star):
             req.extra_user_content_parts = [TextPart(text=block).mark_as_temp()]
         else:
             parts_list.append(TextPart(text=block).mark_as_temp())
-        if hasattr(event, "set_extra"):
-            event.set_extra("kaju_mem_hits", [str(h["id"]) for h in hits])
+
+    def _remember_hits(self, event, query, hits, degraded=False, max_chars=240):
+        lines = self._format_memory_lines(hits, max_chars=max_chars)
+        ids = event.get_extra("kaju_mem_hits") or []
+        event.set_extra("kaju_mem_hits", list(dict.fromkeys([*ids, *(h["id"] for h in hits)])))
+        backed = [h for h in hits if h.get("speaker") and not h.get("is_subjective")]
+        if (review.CORRECTION.search(query) or "谁" in query or len({h["owner_qq"] for h in backed}) > 1
+                or (backed and (degraded or any(h["status"] != "active" for h in backed)))):
+            event.set_extra("kaju_memory_check", "\n".join(self._format_memory_lines(backed[:3])))
+        return lines
+
+    @filter.after_message_sent()
+    async def credit_recalled(self, event: AstrMessageEvent):
+        ids = event.get_extra("kaju_mem_hits")
+        if not ids:
+            return
+        parts = getattr(event.get_result(), "chain", None) or []
+        answer = " ".join(part if isinstance(part, str) else str(getattr(part, "text", "")) for part in parts)
+        if not answer.strip():
+            return
+        event.set_extra("kaju_mem_hits", [])
+        said = event.get_message_str() or ""
+        reply, echo = weigh.keywords(answer), weigh.keywords(said)
+        where, params = self.container.query_context(event).memory_scope_sql()
+        db = self.container.memory_store.db
+        marks = ",".join("?" for _ in ids)
+        with db.readonly() as conn:
+            rows = conn.execute(f"SELECT id,kind,content FROM memories WHERE {where} AND id IN ({marks})",
+                                (*params, *ids)).fetchall()
+        used = []
+        for row in rows:
+            text = row["content"]
+            key, value = attribute(text) if row["kind"] == "person_fact" else ("", "")
+            if ((key and len(value) >= 2 and value in answer.casefold() and value not in said.casefold())
+                    or weigh.used_terms(weigh.keywords(text), reply, echo, set())):
+                used.append((time.time(), row["id"], *params))
+        if not used:
+            return
+        with db.transaction() as conn:
+            conn.executemany(f"UPDATE memories SET uses=uses+1,last_used=? WHERE id=? AND {where}", used)
 
     @filter.llm_tool(name="search_memory")
     async def search_memory(self, event: AstrMessageEvent, query: str, top_k: int = 6):
@@ -384,7 +424,7 @@ class KajuBridge(Star):
         hits = res.get("hits") or []
         if not hits:
             return "未找到与该查询相关的长期记忆。"
-        lines = self._format_memory_lines(hits, max_chars=320)
+        lines = self._remember_hits(event, q, hits, res.get("degraded_rerank"), max_chars=320)
         return "检索到以下长期记忆：\n" + "\n".join(lines)
 
     @filter.llm_tool(name="ingest_text")
@@ -416,38 +456,34 @@ class KajuBridge(Star):
         else:
             mem_kind = "summary"
             subjective = False
-        evidence = []
+        imp = max(1, min(3, int(importance or 2)))
+        mid = ""
         owner = sid if ctx.is_private else ""
-        if mem_kind == "person_fact":
+        needs_source = mem_kind in ("person_fact", "keepsake")
+        if needs_source:
             raw_id = event.get_extra("kaju_raw_id")
             rows = self.container.memory_store.raw.by_ids([raw_id]) if raw_id else []
-            source = source_for(rows, sid, fact=body)
+            source = source_for(rows, sid, fact=body if mem_kind == "person_fact" else "")
             if source and (source["platform"], source["chat_id"], source["scope"]) == (platform, chat_id, scope):
-                evidence = evidence_for(source)
-                owner = source["sender_id"]
-            else:
+                if mem_kind == "person_fact":
+                    mid = record_fact(self.container.memory_store, source, body[:1200], importance=imp, origin="tool:ingest_text")
+                else:
+                    mid = record_keepsake(self.container.memory_store, source, body[:1200], quote=source["content"],
+                                          importance=imp, origin="tool:ingest_text")
+            if not mid:
                 mem_kind, owner = "summary", ""
-        imp = max(1, min(3, int(importance or 2)))
-        key = f"{chat_id}:{mem_kind}:{body[:120]}" + (f":{owner}" if evidence else "")
-        mid = "tool_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:14]
-        now = time.time()
-        self.container.memory_store.memories.upsert(
-            mem_id=mid,
-            kind=mem_kind,
-            content=body[:1200],
-            platform=platform,
-            chat_id=chat_id,
-            owner_qq=owner,
-            evidence=evidence,
-            privacy_scope=scope,
-            is_subjective=subjective,
-            importance=imp,
-            source_ref=f"tool:ingest_text:{chat_id}",
-            event_ts=now,
-            created_at=now,
-            updated_at=now,
-        )
-        await self.container._embed_memory_best_effort(mid, body[:1200])
+        if not mid:
+            key = f"{platform}:{chat_id}:{scope}:{raw_kind}:{sid}:{body[:1200]}"
+            mid = self.container.memory_store.memories.upsert(
+                mem_id="tool_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:14],
+                kind=mem_kind, content=body[:1200], platform=platform, chat_id=chat_id,
+                owner_qq=owner, privacy_scope=scope, is_subjective=subjective, importance=imp,
+                source_ref=f"tool:ingest_text:{chat_id}",
+                status="disputed" if needs_source else "active",
+            )
+        stored = self.container.memory_store.memories.get(mid)
+        if stored["status"] == "active":
+            await self.container._embed_memory_best_effort(mid, stored["content"])
         return f"已记入当前会话的长期记忆（id={mid}，类型={mem_kind}，范围={scope}）。"
 
     async def _memory_maintenance_loop(self) -> None:

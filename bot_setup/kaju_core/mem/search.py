@@ -9,6 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
+from . import facts
 from .repos import UnifiedMemoryStore
 from .schema import tokenize_fts, unpack_f16
 
@@ -50,7 +51,7 @@ class QueryContext:
             return "group"
         return "private_owner" if self.is_owner else "private_other"
 
-    def memory_scope_sql(self) -> tuple[str, list[Any]]:
+    def memory_scope_sql(self, as_of: float | None = None) -> tuple[str, list[Any]]:
         """Return (where_clause, params) enforcing hard privacy boundaries at SQL level."""
         visible = ["(privacy_scope = ? AND chat_id = ?)", "privacy_scope = 'public'"]
         params: list[Any] = [self.platform, self.scope, self.chat_id]
@@ -61,10 +62,22 @@ class QueryContext:
             if self.allow_quarantined:
                 visible.append("privacy_scope = 'quarantined'")
                 statuses.append("quarantined")
-        clauses = ["platform = ?", "superseded_by = ''", "(" + " OR ".join(visible) + ")"]
+        clauses = ["platform = ?", "(" + " OR ".join(visible) + ")",
+                   "NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.target_type='memory' AND t.target_id=memories.id)"]
         placeholders = ",".join("?" for _ in statuses)
-        clauses.append(f"status IN ({placeholders})")
+        valid = f"(status IN ({placeholders}) AND superseded_by='')"
         params.extend(statuses)
+        if as_of is not None:
+            # Only confirmed state transitions have a validity interval. Mistakes never return.
+            valid = f"""({valid} OR (status='superseded' AND superseded_by<>'' AND kind='person_fact'
+                        AND json_extract(meta_json, '$.valid_until') > ?))"""
+            params.append(as_of)
+            valid += " AND event_ts <= ?"
+            params.append(as_of)
+        clauses.extend([valid, """CASE WHEN json_valid(meta_json) THEN
+                        COALESCE(json_extract(meta_json,'$.expires_at'), 1e30)>?
+                        AND NOT COALESCE(json_extract(meta_json,'$.retired'),0) ELSE 0 END"""])
+        params.append(time.time() if as_of is None else as_of)
         return " AND ".join(clauses), params
 
 
@@ -133,6 +146,9 @@ class HybridRetriever:
         from ..memory.review import content_words
 
         last = rows[1]["content"][:160]
+        field, subject, topic = facts.question_topic(last)
+        if field:
+            return subject[-24:] + topic
         common = content_words(last) & content_words(rows[0]["content"][:200])
         return max((w for w in common if len(w) >= 3), key=lambda w: (len(w), w), default="")
 
@@ -148,10 +164,16 @@ class HybridRetriever:
         query_vec: list[float] | None = None,
         use_rerank: bool = True,
         turn: Any = None,
+        as_of: float | None = None,
     ) -> dict[str, Any]:
         """Search memories strictly within `ctx`. Zero hits return empty list (never fallback)."""
         t0 = time.perf_counter()
-        where_sql, params = ctx.memory_scope_sql()
+        now = time.time()
+        if as_of is None:
+            as_of = facts.query_time(query, now)
+        where_sql, params = ctx.memory_scope_sql(as_of)
+        field, subject, _ = facts.question_topic(query)
+        sender = str(turn.get_sender_id()) if hasattr(turn, "get_sender_id") else ""
         if kinds:
             ph = ",".join("?" for _ in kinds)
             where_sql += f" AND kind IN ({ph})"
@@ -166,7 +188,9 @@ class HybridRetriever:
                        CASE WHEN owner_qq <> '' AND json_valid(evidence_json)
                             AND json_extract(evidence_json, '$[0].sender_id') = owner_qq
                             THEN json_extract(evidence_json, '$[0].sender_name') END AS speaker,
-                       source_ref, is_subjective, importance, retention, uses, emotion, status,
+                       source_ref, is_subjective, importance, retention, uses, last_used, emotion, status,
+                       json_extract(meta_json,'$.last_seen') AS last_seen,
+                       json_extract(meta_json,'$.kind') AS duration,
                        event_ts, created_at
                 FROM memories
                 WHERE {where_sql}
@@ -188,12 +212,31 @@ class HybridRetriever:
             speaker = item["speaker"]
             if item["kind"] == "person_fact" and item["source_ref"].startswith("batch_extract:") and not speaker:
                 continue
+            if item["kind"] == "person_fact":
+                item["field"] = facts.attribute(item["content"], speaker or "")[0]
+                if item["status"] == "superseded" and item["field"] != field:
+                    continue
             if speaker:
                 speaker = "".join(c for c in speaker if c.isprintable() and c not in "<>[]")[:40]
                 item["speaker"] = speaker
                 if speaker and not item["content"].startswith(speaker):
                     item["content"] = f"{speaker}：{item['content']}"
             eligible[row["id"]] = item
+        direct = set()
+        if field:
+            named = {m["owner_qq"] for m in eligible.values() if m["speaker"] and subject.endswith(m["speaker"])}
+            if not named and sender and subject.endswith("我"):
+                named = {sender}
+            private_self = ctx.is_private and (not subject or subject.endswith("我")) and not sender
+            direct = {oid for oid, m in eligible.items() if m.get("field") == field and m.get("speaker")
+                      and (private_self or (len(named) == 1 and m["owner_qq"] in named))}
+            if direct:
+                eligible = {oid: eligible[oid] for oid in direct}
+            elif named:
+                eligible = {oid: m for oid, m in eligible.items()
+                            if len(named) == 1 and m["kind"] == "keepsake" and m["owner_qq"] in named}
+            elif subject:
+                eligible = {oid: m for oid, m in eligible.items() if m.get("field") != field}
         eligible_ids = list(eligible.keys())
 
         # 1. Lexical recall via FTS5 strictly intersected with SQL-filtered eligible_ids
@@ -255,7 +298,7 @@ class HybridRetriever:
         # The speaker's name isn't necessarily present in the indexed claim.
         for oid, item in eligible.items():
             name = item["speaker"]
-            if name and len(name) >= 2 and name.casefold() in query.casefold():
+            if oid in direct or (name and len(name) >= 2 and name.casefold() in query.casefold()):
                 fts_ranks.setdefault(oid, 1)
 
         # 3. RRF Fusion + bounded importance/retention tie-breaker (zero hits if neither matched!)
@@ -276,32 +319,30 @@ class HybridRetriever:
                 rrf += 1.0 / (60.0 + vec_ranks[oid])
             if oid in fts_ranks:
                 rrf += 1.0 / (60.0 + fts_ranks[oid])
-            # Small bounded boost (<= 15% of top RRF) for importance & retention so relevance always leads
-            boost = 0.0012 * min(3, int(row.get("importance", 1))) + 0.0008 * min(1.0, float(row.get("retention", 1.0)))
-            rrf_scored.append((rrf + boost, oid))
+            row["retention"] = facts.strength(row, now if as_of is None else as_of)
+            prior = 0.06 * min(3, max(0, row["importance"])) / 3 + 0.09 * row["retention"]
+            row["prior"] = prior
+            rrf_scored.append((rrf * (1 + prior), oid))
         rrf_scored.sort(key=lambda pair: (-pair[0], pair[1]))
         top_cands = rrf_scored[:recall_limit]
 
         # 4. Local cross-encoder rerank via infinity-emb (bge-reranker-v2-m3), graceful degradation on error
         degraded = False
-        final_pairs: list[tuple[str, float, float | None]] = []
+        reranked = {}
         if use_rerank and self.embed is not None and len(top_cands) > 1:
             docs = [eligible[oid]["content"] for _, oid in top_cands]
-            ranking = await self.embed.rerank(query, docs, top_n=min(top_k, len(docs)))
-            degraded = bool(getattr(ranking, "degraded", False))
-            if not degraded and ranking:
-                for idx, rscore in ranking:
-                    rrf_val, oid = top_cands[idx]
-                    final_pairs.append((oid, rrf_val, float(rscore)))
-            else:
-                final_pairs = [(oid, rrf_val, None) for rrf_val, oid in top_cands[:top_k]]
-        else:
-            final_pairs = [(oid, rrf_val, None) for rrf_val, oid in top_cands[:top_k]]
+            try:
+                ranking = await self.embed.rerank(query, docs, top_n=len(docs))
+                degraded = bool(getattr(ranking, "degraded", False))
+                if not degraded:
+                    reranked = dict(ranking)
+            except OSError:
+                degraded = True
 
-        hits = []
-        seen = set()
+        ranked = []
         key = normalize_key(query)
-        for oid, rrf_val, rscore in final_pairs:
+        for i, (rrf_val, oid) in enumerate(top_cands):
+            rscore = reranked.get(i)
             item = eligible[oid]
             body = normalize_key(item["content"])
             exact = len(key) >= 2 and key in body
@@ -309,15 +350,27 @@ class HybridRetriever:
                 relevant = rscore >= 0.20
             else:
                 relevant = vec_scores.get(oid, 0) >= 0.55 or (oid in fts_ranks and not vec_scores)
-            if not (exact or relevant) or body in seen:
+            if not (exact or relevant or oid in direct):
                 continue
-            seen.add(body)
+            semantic = rscore if rscore is not None else vec_scores.get(oid, 0.0)
+            item["score"] = 0.72 * semantic + 0.08 * min(rrf_val * 30, 1) + item.pop("prior") + 0.05 * exact
             item["is_subjective"] = bool(item.get("is_subjective"))
             item["rrf_score"] = round(rrf_val, 6)
             item["vec_score"] = round(vec_scores[oid], 4) if oid in vec_scores else None
             item["fts_rank"] = fts_ranks.get(oid)
             item["rerank_score"] = round(rscore, 4) if rscore is not None else None
-            hits.append(item)
+            ranked.append((item, body))
+
+        # A concurrent correction can land while the local model is scoring.
+        valid = self._verified(ranked, where_sql, params)
+        ranked.sort(key=lambda pair: (pair[0]["score"], pair[0]["event_ts"]), reverse=True)
+        hits = []
+        seen = set()
+        for item, body in ranked:
+            identity = (item["owner_qq"], body)
+            if item["id"] in valid and identity not in seen and len(hits) < top_k:
+                seen.add(identity)
+                hits.append(item)
 
         return {
             "hits": hits,
@@ -325,6 +378,28 @@ class HybridRetriever:
             "eligible_count": len(eligible),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
         }
+
+    def _verified(self, ranked, where_sql, params) -> set[str]:
+        """Recheck current visibility and verify the actual speakers for backed claims."""
+        if not ranked:
+            return set()
+        ids = json.dumps([item["id"] for item, _ in ranked])
+        with self.store.db.readonly() as conn:
+            rows = conn.execute(f"""
+                SELECT id FROM memories WHERE id IN (SELECT value FROM json_each(?)) AND {where_sql}
+                AND NOT (kind IN ('person_fact','keepsake') AND json_type(evidence_json,'$[0].sender_id') IS NOT NULL
+                  AND (owner_qq<>json_extract(evidence_json,'$[0].sender_id')
+                   OR COALESCE(json_array_length(evidence_json,'$[0].msg_ids'),0)=0
+                   OR NOT EXISTS (SELECT 1 FROM raw_messages AS speaker
+                        WHERE speaker.id=json_extract(evidence_json,'$[0].msg_ids[#-1]')
+                          AND speaker.sender_name=json_extract(evidence_json,'$[0].sender_name'))
+                   OR EXISTS (SELECT 1 FROM json_each(evidence_json,'$[0].msg_ids') AS ref
+                       LEFT JOIN raw_messages AS r ON r.id=ref.value AND r.platform=memories.platform
+                         AND r.scope=memories.privacy_scope AND r.chat_id=memories.chat_id
+                         AND r.role='user' AND r.sender_id=memories.owner_qq
+                       WHERE r.id IS NULL)))
+                """, (ids, *params))
+            return {row[0] for row in rows}
 
     async def search_knowledge(
         self,
