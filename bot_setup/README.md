@@ -1,73 +1,93 @@
-# bot_setup · 机器人代码
+# KajuBot 部署与维护
 
-AstrBot（aiocqhttp 适配器）+ SnowLuma（OneBot v11）+ 一个小号 QQ。主人的 QQ 登记在身份表 `kaju_data/self/people/people.json`。
+[返回项目首页和架构图](../README.md)
 
-各插件的做法和配置项见 [docs/插件说明.md](docs/插件说明.md)。
+以下步骤适用于**已有的 Windows 版 AstrBot v4 实例**。所有 PowerShell 命令都从仓库根目录执行。部署工具会复制代码，账号登录、模型配置和角色数据需要自行准备。
 
-## 目录
+## 1. 选定实例
 
-| 路径 | 内容 |
-|---|---|
-| `bot-panel.ps1` / `佳树控制台.vbs` / `icons/` | 控制台：启停机器人、群聊插话滑块、群聊暂停、拖图加表情包 |
-| `persona-editor.ps1` + `tools/persona.py` | 人格微调：人设、关于自己、工具权限、出错回复、历史版本；`persona.py export` / `sync` 在 AstrBot 和人格正本之间同步 |
-| `meme-manager.ps1` + `tools/memes.py` | 表情包管理：所有包共用一套分类，增删改、回收站 |
-| `tools/memsea.py` + `memsea/` | 记忆星海：把她记得的东西画成 3D 星图 |
-| `tools/botctl.py` + `tools/kajudata.py` | 部署插件和核心代码、热重载、看和改插件配置、身份表、清缓存、备份 |
-| `kaju_core/` | 角色本体，不依赖 AstrBot：`senses`（感官）、`heart`（心情）、`memory`（记忆）、`learn`（学习）、`life`（生活）、`voice`（说话），`people.py`（身份表）、`body.py`（宿主接口）、`parts.py`（各部分登记表）、`paths.py`（数据位置） |
-| `kaju_platforms/` | 各平台的接入：`bili/`、`douyin/`（链接、登录、私信、下载）、`shared/`（自己刷视频、私信规则、找主人）、`dm/`（私信逻辑）、`qq/`（QQ 上的动作） |
-| `kaju_astr/` | `body.py` 在 AstrBot 上的实现 |
-| `plugins/<名字>/` | AstrBot 插件外壳，部署后名为 `astrbot_plugin_<名字>`，逻辑在 `kaju_core/<块>/mind.py` |
-| `tests/` | 离线测试（AstrBot 由 `tests/stubs` 代替；部分带 `--live` 调用真实模型） |
-| `patches/*.patch` | 第三方插件 memorix、meme_manager 的本地补丁 |
-| `scheduled-tasks/*.xml` | 计划任务导出（AstrBot、SnowLuma、掉线重连） |
-| `qq-watchdog.ps1` / `.vbs` | 掉线自动重连 |
+先用 SnowLuma（OneBot v11）连接 AstrBot 的 `aiocqhttp` 适配器，确认 QQ 可以收发消息，再配置 AstrBot 的主模型。
 
-数据在 `kaju_data/`：`self/` 是角色本身（需要备份），`accounts/` 是 API key 和登录信息（不能外传），`cache/` 随时可清。
+在同一个 PowerShell 窗口里指定实例根目录。这个目录下应当能看到 `core\data` 和 `venv`。
 
-## 插件
-
-| 插件 | 作用 |
-|---|---|
-| kaju_basics 佳树基础 | 唤醒、消息管道（连发合并、引用、稳定前缀、请求时限）、看图看视频读文件听语音听音乐、B站和抖音链接、小号登录、自己刷视频、挑主模型、Ollama 看门狗 |
-| kaju_style 说话习惯 | 大脑出指导 → 回复器用她的口吻写 → 核对 → 分条发出 |
-| kaju_heart 心情与好感 | 心情、好感、关系、心事、余韵、喜好、看视频读书时的感受、找主人帮忙 |
-| memory_weight 记忆轻重 | 铭记、褪色、用上更牢、触景生情、珍藏的文件、工作记忆、没结果的事、人物印象 |
-| kaju_learn 学到的东西 | 从聊天和看过的内容里学知识、睡前消化、自己去查、每晚复盘和教训、边读边想、群里的叫法 |
-| kaju_life 佳树的生活 | 日程、日记、关于自己 |
-| address_book 称呼簿 | 谁叫什么（"兄长大人"只叫主人） |
-| smart_chime_in 聪明插话 | 群聊中什么时候主动接话 |
-| kaju_dm 佳树私信 | B站、抖音私信，互关才回，回关和超额视频要主人批准 |
-| follow_through 说到做到 | 能力清单，答应的事没做就后台补做；**新加的 LLM 工具必须加进它的 `CAPABILITY_LABELS`** |
-| qzone_post 发说说 | 每晚写说说草稿，主人批准后发出 |
-| group_peek 看群 | `peek_group_chat` / `send_group_message` |
-| meme_saver 存表情 | `save_meme`（依赖 meme_manager） |
-| memorix、meme_manager | 第三方插件（长期记忆、表情包），本地改动见 `patches/` |
-
-本地运行的只有两个模型：记忆向量 bge-m3（便携 Ollama，`local_vision/runtime.ps1`）和语音转文字 SenseVoice（`models/`）。其余都用 API：大脑和看图看视频用 Gemini，回复器用 Claude。
-
-时间：机器人按 AstrBot 配置的时区（Asia/Shanghai）计算日程和日期，与服务器本机时区无关。
-
-## 常用操作
-
-```bat
-:: 启动 / 状态（也可以直接用控制台）
-powershell -File bot_setup\bot-panel.ps1 -Action start -Quiet
-powershell -File bot_setup\bot-panel.ps1 -Action status -Quiet
-
-:: 改完源码：先跑测试，再部署 + 热重载
-<venv>\Scripts\python.exe -I bot_setup\tests\test_plugins.py
-python bot_setup\tools\botctl.py deploy kaju_core --reload
-
-:: 生成记忆星海并用浏览器打开
-<venv>\Scripts\python.exe -I bot_setup\tools\memsea.py build --open
-
-:: 清缓存（先 --dry 看会删什么）/ 备份角色数据（--accounts 连登录一起）
-python bot_setup\tools\botctl.py clean-cache --dry
-python bot_setup\tools\botctl.py backup-self
-
-:: 看 / 改插件配置（嵌套项用点号）
-python bot_setup\tools\botctl.py config kaju_style
-python bot_setup\tools\botctl.py config kaju_style bedtime.nag_chance=0.2
+```powershell
+$env:ASTRBOT_INSTANCE_DIR = Read-Host '请输入 AstrBot 实例的绝对路径'
+$py = Join-Path $env:ASTRBOT_INSTANCE_DIR 'venv\Scripts\python.exe'
+& $py --version
 ```
 
-`<venv>` 是 AstrBot 实例的 Python 虚拟环境。只重启 AstrBot：结束占用 6185 / 6199 端口的进程，再运行 `bot-panel.ps1 -Action start -Quiet`（只拉起缺的部分）。跑全部离线测试：`tests/` 下每个 `test_*.py` 各运行一遍，结尾打印 ALL OK。
+也可以在 `kaju_data/accounts/panel.json` 中设置 `astrbot_instance_dir`。有多个实例时，建议显式指定目标，避免[自动发现](kaju_core/env.py)选中其他实例。
+
+## 2. 准备本地配置
+
+| 位置 | 用途 |
+| --- | --- |
+| `kaju_data/self/` | 角色、记忆、日记和表情包。主人的身份登记在 [`people/people.json`](kaju_core/people.py) |
+| `kaju_data/accounts/` | 模型配置、密钥和平台登录信息。只在本机保存 |
+| `kaju_data/cache/` | 下载文件、媒体处理缓存等。清理前用 `clean-cache --dry` 预览 |
+
+**回复模型**　[回复器](kaju_core/voice/replyer.py)只使用兼容 OpenAI 接口的服务。以下模型配置都在 `kaju_data/accounts/` 下。
+
+- 如果 `model_router.json` 中的 `tasks.replyer.models` 非空，按[任务路由](kaju_core/senses/omni.py)选择候选模型。
+- 否则，在 `text_models.json` 的 `keys` 数组中按 [`rewrite.replyer_models`](plugins/kaju_style/_conf_schema.json) 匹配名称前缀。每项填写 `name`、`base_url`、`api_key` 和 `model`。
+- 核对、选表情等任务的[模型槽位](kaju_core/slots.py)在 `model_slots.json` 中配置。
+
+**本地检索**　默认连接 `127.0.0.1:7997` 的 Infinity，使用 `BAAI/bge-m3` 生成向量，使用 `BAAI/bge-reranker-v2-m3` 重排候选。仓库里的[启动脚本](../local_embed/runtime-launch.cmd)要求 CUDA 和已安装 Infinity 的 `local_embed/venv`。如需改用 Ollama，可给机器人进程设置 `KAJU_EMBED_BACKEND=ollama`，此时不提供上述重排服务。
+
+**可选依赖**　多媒体依赖见 [requirements.txt](plugins/kaju_basics/requirements.txt)。[收藏表情](plugins/meme_saver/)需要第三方 `meme_manager`。内置长期记忆可独立工作，检测到旧版 Memorix 在运行时，[`kaju` 插件](plugins/kaju/main.py)会跳过自动注入，避免重复。
+
+## 3. 备份并部署
+
+先把运行目录里手动改过的代码保存到别处。`deploy` 会替换 `core/data/kaju_lib/` 下的三个库和 `core/data/plugins/` 下对应的自有插件目录。默认备份包含角色数据、AstrBot 数据库和相关插件配置，**不含运行目录里的源码**。
+
+```powershell
+& $py -I bot_setup\tools\botctl.py backup-self
+if ($LASTEXITCODE -ne 0) { throw '备份失败，已停止部署' }
+& $py -I bot_setup\tools\botctl.py deploy
+```
+
+备份写入 `_backup/`。如需一起保存登录信息和密钥，给 `backup-self` 加上 `--accounts`。请妥善保管备份。
+
+准备好本地 Infinity 环境后，运行以下命令启动并检查服务。随后启动或重启 AstrBot，在插件页确认 `kaju`、`kaju_basics` 和 `kaju_style` 已加载。
+
+```powershell
+& $py -I bot_setup\tools\botctl.py embed start
+& $py -I bot_setup\tools\botctl.py embed status
+```
+
+## 日常维护
+
+热重载需要登录 AstrBot Dashboard。**切换实例目录不会自动切换 Dashboard**。使用 `--reload` 前，确认 `ASTRBOT_URL` 和 `ASTRBOT_DASHBOARD_PASSWORD` 对应目标实例。也可以在 `panel.json` 中配置 `dashboard_url` 和 `dashboard_password`。
+
+| 目的 | 操作 |
+| --- | --- |
+| 更新三个共享库 | `& $py -I bot_setup\tools\botctl.py deploy kaju_core --reload` |
+| 更新单个插件 | `& $py -I bot_setup\tools\botctl.py deploy kaju_style --reload` |
+| 预览缓存清理范围 | `& $py -I bot_setup\tools\botctl.py clean-cache --dry` |
+| 在本机查看记忆星海 | `& $py -I bot_setup\tools\memsea.py build --open` |
+
+只指定 `kaju_core` 会更新共享库，不会复制插件源码。加上 `--reload` 会尝试重载受影响的插件。若工具提示需要重启，请重启 AstrBot。
+
+[佳树控制台](佳树控制台.vbs)可以管理启停、群聊插话和表情包。启动器和[面板脚本](bot-panel.ps1)里有按 `D:\JiashuBot` 编写的本机路径，换目录后需先调整。计划任务目录提供的是[模板](scheduled-tasks/)。
+
+## 离线检查
+
+用实例的 Python 运行下列测试（建议 Python 3.12）。这些测试使用临时数据，无需启动机器人。
+
+```powershell
+& $py -I -B -X utf8 bot_setup\tests\test_p0_safety.py
+& $py -I -B -X utf8 bot_setup\tests\test_p2_memory.py
+& $py -I -B -X utf8 bot_setup\tests\test_p3_voice_and_bridge.py
+```
+
+另跑 [test_plugins.py](tests/test_plugins.py) 时，使用 `--in-process` 可避免脚本尝试启动本地 Ollama。
+
+## 从哪里读代码
+
+| 想了解的部分 | 入口 |
+| --- | --- |
+| 消息处理和群聊插话 | [基础事件](plugins/kaju_basics/) · [群聊判断](plugins/smart_chime_in/) · [回复钩子](plugins/kaju_style/) |
+| 记忆与人物 | [记忆写入和注入](plugins/kaju/) · [事实提取](kaju_core/mem/extractor.py) · [混合检索](kaju_core/mem/search.py) · [工作记忆](kaju_core/memory/) |
+| 回复生成 | [规划与核对](kaju_core/voice/mind.py) · [上下文去重](kaju_core/voice/continuation.py) · [表情选择](kaju_core/voice/meme.py) |
+| 框架和平台 | [宿主接口](kaju_core/body.py) · [AstrBot 适配](kaju_astr/) · [QQ、B 站与抖音](kaju_platforms/) |
+| 部署与备份 | [命令入口](tools/botctl.py) · [数据与代码管理](tools/kajudata.py) |

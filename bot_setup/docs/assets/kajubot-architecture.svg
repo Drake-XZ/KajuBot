@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="812" height="430" viewBox="42 47 812 430" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">佳树如何处理 QQ 消息</title>
+  <desc id="desc">SnowLuma 将 QQ 消息交给 AstrBot。群聊插件决定是否主动接话。记忆模块从本地数据库查找相关记录，借助 Infinity 计算相关性。对话模块结合上下文生成回复，经过去重、核对和配图后交回 AstrBot 发送。</desc>
+  <style>
+    svg {
+      --bg: #f6f8fb; --paper: #ffffff; --title: #13263a; --body: #364b63;
+      --main: #007668; --mint: #d9f5ed; --main-line: #72c2b2;
+      --side: #485daf; --sky: #e8eefe; --side-line: #b4c4ef;
+      --other: #965215; --sand: #ffefd7; --other-line: #e6bd82;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --bg: #101822; --paper: #182432; --title: #f4f8fd; --body: #c7d6e7;
+        --main: #63e2c9; --mint: #103f3c; --main-line: #348f82;
+        --side: #b1c3ff; --sky: #263758; --side-line: #5069aa;
+        --other: #ffcb85; --sand: #48331c; --other-line: #946831;
+      }
+    }
+    text { font: 14px "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; fill: var(--body) }
+    .title { font-size: 17px; font-weight: 700; fill: var(--title) }
+    .main { color: var(--main); --tint: var(--mint); --line: var(--main-line) }
+    .side { color: var(--side); --tint: var(--sky); --line: var(--side-line) }
+    .other { color: var(--other); --tint: var(--sand); --line: var(--other-line) }
+    .box { fill: var(--paper); stroke: var(--line); stroke-width: 1.4 }
+    .icon { stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; fill: none }
+    .links path { stroke: currentColor; stroke-width: 1.7; fill: none; marker-end: url(#side) }
+    .links .main { stroke-width: 2.2; marker-end: url(#main) }
+    .links .other { marker-end: url(#other) }
+    .optional { stroke-dasharray: 5 4 }
+    .labels text { font-weight: 500; text-anchor: middle; fill: currentColor; stroke: var(--bg); stroke-width: 8; stroke-linejoin: round; paint-order: stroke fill }
+  </style>
+  <defs>
+    <marker id="main" markerWidth="9" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 9 5 0 10Z" fill="var(--main)"/></marker>
+    <marker id="side" markerWidth="9" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 9 5 0 10Z" fill="var(--side)"/></marker>
+    <marker id="other" markerWidth="9" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 9 5 0 10Z" fill="var(--other)"/></marker>
+  </defs>
+  <rect x="42" y="47" width="812" height="430" rx="15" fill="var(--bg)"/>
+  <g class="links">
+    <path class="main" d="M 99 135 L 99 229"/>
+    <path class="other" d="M 99 295 L 99 389"/>
+    <path class="other optional" d="M 213 389 L 213 295"/>
+    <path class="side" d="M 228 229 L 228 218.6 Q 228 209 237.6 209 L 364 209 Q 376 209 376 197 L 376 135"/>
+    <path class="side" d="M 541 102 H 646"/>
+    <path class="side" d="M 520 135 L 520 145.4 Q 520 155 529.6 155 L 656 155 Q 668 155 668 167 L 668 229"/>
+    <path class="side" d="M 448 135 L 448 229"/>
+    <path class="main" d="M 249 262 H 354"/>
+    <path class="main" d="M 448 295 L 448 389"/>
+    <path class="main" d="M 376 389 L 376 327 Q 376 315 364 315 L 233 315 Q 228 315 228 310 L 228 295"/>
+    <path class="main" d="M 213 229 L 213 135"/>
+    <path class="side" d="M 520 295 L 520 305.4 Q 520 315 529.6 315 L 656 315 Q 668 315 668 327 L 668 389"/>
+    <path class="side optional" d="M 541 422 H 646"/>
+  </g>
+  <g class="labels">
+    <text class="main" x="99" y="187">SnowLuma</text>
+    <text class="other" x="99" y="347">群消息</text>
+    <text class="other" x="213" y="347">决定插话</text>
+    <text class="side" x="301" y="214">消息与查询</text>
+    <text class="side" x="594" y="107">读写记录</text>
+    <text class="side" x="594" y="160">计算相关性</text>
+    <text class="side" x="448" y="187">相关记忆</text>
+    <text class="main" x="302" y="267">请求回复</text>
+    <text class="main" x="448" y="347">回复草稿</text>
+    <text class="main" x="301" y="320">返回结果</text>
+    <text class="main" x="213" y="187">发回会话</text>
+    <text class="side" x="594" y="320">撰写回复</text>
+    <text class="side" x="594" y="427">按需核对</text>
+  </g>
+  <g id="node-qq" class="main" transform="translate(63 69)">
+    <rect class="box" width="186" height="66" rx="12"/>
+    <rect x="11" y="16" width="34" height="34" rx="10" fill="var(--tint)"/>
+    <g class="icon" transform="translate(16 21)"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-8l-5 3v-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z M7.5 9h9m-9 4h5"/></g>
+    <text class="title" x="54" y="29">QQ</text>
+    <text x="54" y="50">私聊与群聊</text>
+  </g>
+  <g id="node-host" class="main" transform="translate(63 229)">
+    <rect class="box" width="186" height="66" rx="12"/>
+    <rect x="11" y="16" width="34" height="34" rx="10" fill="var(--tint)"/>
+    <g class="icon" transform="translate(16 21)"><rect x="8" y="2" width="8" height="6" rx="2"/><rect x="1.5" y="16" width="8" height="6" rx="2"/><rect x="14.5" y="16" width="8" height="6" rx="2"/><path d="M12 8v4m-6.5 4v-4h13v4"/></g>
+    <text class="title" x="54" y="29">AstrBot</text>
+    <text x="54" y="50">收发与分派消息</text>
+  </g>
+  <g id="node-chime" class="other" transform="translate(63 389)">
+    <rect class="box" width="186" height="66" rx="12"/>
+    <rect x="11" y="16" width="34" height="34" rx="10" fill="var(--tint)"/>
+    <g class="icon" transform="translate(16 21)"><path d="M3 6a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H9l-5 4v-4a2 2 0 0 1-1-2Z M12 19h4l4 3v-3a2 2 0 0 0 2-2V9 M7 9.5h.3m3 0h.3m3 0h.3"/></g>
+    <text class="title" x="54" y="29">群聊插话</text>
+    <text x="54" y="50">判断是否主动接话</text>
+  </g>
+  <g id="node-memory" class="side" transform="translate(355 69)">
+    <rect class="box" width="186" height="66" rx="12"/>
+    <rect x="11" y="16" width="34" height="34" rx="10" fill="var(--tint)"/>
+    <g class="icon" transform="translate(16 21)"><path d="M11.8 6C9 4 6 3.5 2 4v15c3.8-.5 6.8 0 10 2 3.2-2 6.2-2.5 10-2V4c-4-.5-7 0-10 2v15M6 8l3 1m-3 3 3 1"/></g>
+    <text class="title" x="54" y="29">记忆管理</text>
+    <text x="54" y="50">记录和检索对话</text>
+  </g>
+  <g id="node-style" class="main" transform="translate(355 229)">
+    <rect class="box" width="186" height="66" rx="12"/>
+    <rect x="11" y="16" width="34" height="34" rx="10" fill="var(--tint)"/>
+    <g class="icon" transform="translate(16 21)"><path d="M14 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-8M8 16l4-1L22 5l-3-3L9 12Z M16 5l3 3"/></g>
+    <text class="title" x="54" y="29">对话规划</text>
+    <text x="54" y="50">确定内容和语气</text>
+  </g>
+  <g id="node-db" class="side" transform="translate(647 69)">
+    <rect class="box" width="186" height="66" rx="12"/>
+    <rect x="11" y="16" width="34" height="34" rx="10" fill="var(--tint)"/>
+    <g class="icon" transform="translate(16 21)"><ellipse cx="12" cy="5.5" rx="8.5" ry="3.5"/><path d="M3.5 5.5v13a8.5 3.5 0 0 0 17 0v-13M3.5 12a8.5 3.5 0 0 0 17 0"/></g>
+    <text class="title" x="54" y="29">kaju_mem.db</text>
+    <text x="54" y="50">消息与长期记忆</text>
+  </g>
+  <g id="node-embedding" class="side" transform="translate(647 229)">
+    <rect class="box" width="186" height="66" rx="12"/>
+    <rect x="11" y="16" width="34" height="34" rx="10" fill="var(--tint)"/>
+    <g class="icon" transform="translate(16 21)"><path d="M2 12c0-7 6-7 10 0s10 7 10 0-6-7-10 0-10 7-10 0Z"/></g>
+    <text class="title" x="54" y="29">Infinity</text>
+    <text x="54" y="50">本地向量与重排</text>
+  </g>
+  <g id="node-reply" class="main" transform="translate(355 389)">
+    <rect class="box" width="186" height="66" rx="12"/>
+    <rect x="11" y="16" width="34" height="34" rx="10" fill="var(--tint)"/>
+    <g class="icon" transform="translate(16 21)"><circle cx="12" cy="12" r="9.5"/><path d="M7.5 12l3 3 6-6"/></g>
+    <text class="title" x="54" y="29">发送前处理</text>
+    <text x="54" y="50">去重、核对与配图</text>
+  </g>
+  <g id="node-llm" class="side" transform="translate(647 389)">
+    <rect class="box" width="186" height="66" rx="12"/>
+    <rect x="11" y="16" width="34" height="34" rx="10" fill="var(--tint)"/>
+    <g class="icon" transform="translate(16 21)"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></g>
+    <text class="title" x="54" y="29">语言模型</text>
+    <text x="54" y="50">根据任务选择模型</text>
+  </g>
+</svg>

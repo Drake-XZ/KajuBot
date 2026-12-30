@@ -1,90 +1,35 @@
-# KajuBot
+# KajuBot · 温水佳树
 
-KajuBot 是一个基于 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的 QQ 聊天机器人，以《败犬女主太多了！》中的角色温水佳树为原型。她会记住和每个人的相处，有自己的心情，会从聊天和看过的内容里学东西，并以角色的口吻说话。
+佳树是一个基于 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的 QQ 聊天机器人，原型是《败犬女主太多了！》里的温水佳树。她能在私聊里接着上次的话题聊，也会在群里看时机搭话。对话、心情和她对每个人的印象都会影响下一次回复。
 
-> 本项目是个人兴趣项目，与原作及其版权方无关。仓库只包含代码，不包含原作文本。
+[部署与维护](bot_setup/README.md) · [插件源码](bot_setup/plugins/) · [离线测试](bot_setup/tests/) · [架构决策](bot_setup/docs/adr/)
 
-## 功能
+## 佳树怎样回复一条 QQ 消息
 
-| 模块 | 说明 |
-|---|---|
-| 感官 | 看图片、动图和视频（按画面变化选帧），听语音（本地 SenseVoice）和音乐，读文件；支持 B站和抖音链接 |
-| 心情与好感 | 心情随对话变化，关系分多个维度，好感会累积；喜好在相处中形成 |
-| 记忆 | 长期记忆和工作记忆；记忆有轻重、会褪色、会被触发想起；会记下心里的想法、未完成的约定和对每个人的印象 |
-| 学习 | 从聊天、视频、书、音乐和网页搜索里积累知识，越常用越熟；每晚复盘、核对旧知识、总结教训、学习群里的叫法 |
-| 生活 | 每日日程，日记、周记、月记；每晚写一条 QQ 空间说说，经主人批准后发出 |
-| 说话 | 由大模型规划回复内容，再由回复器按角色口吻写出，发送前核对；群聊中自行判断是否插话 |
-| 平台 | QQ 私聊和群聊；B站、抖音私信；自己浏览 B站并分享感受 |
-| 管理工具 | Windows 控制台（启停、群聊插话程度、人格编辑、表情包管理）、记忆可视化、`botctl` 部署和测试工具 |
+图中绿色是回复流程，橙色是群聊插话，蓝色是记忆和模型服务。[查看大图](bot_setup/docs/assets/kajubot-architecture.svg)
 
-## 架构
+![QQ 经 SnowLuma 接入 AstrBot。群聊插件判断是否插话，记忆插件补充相关往事，回复经生成、去重和核对后交回 AstrBot 发送。](bot_setup/docs/assets/kajubot-architecture.svg)
 
-```
-QQ ── SnowLuma (OneBot v11) ── AstrBot ── plugins/（AstrBot 插件外壳）
-                                            │
-                                  kaju_astr/（AstrBot 适配层）
-                                            │
-                    kaju_core/（角色本体，不依赖 AstrBot 和具体聊天平台）
-                    kaju_platforms/（B站、抖音、私信、QQ 的接入）
-```
+- **什么时候接话**　[群聊插件](bot_setup/plugins/smart_chime_in/)会考虑最近谁在跟她说话、上次发言的时间和插话概率。等待时话题有了新进展，她可以放弃这次插话。
+- **想起哪些事**　[记忆模块](bot_setup/kaju_core/mem/)先按平台、会话和可见范围筛选，再结合关键词和向量查找相关记录。排序时也会考虑重要性和记忆随时间的衰减。简短追问可以借用上一轮的话题。
+- **怎么回**　主模型先规划内容，[回复器](bot_setup/kaju_core/voice/replyer.py)再用佳树的口吻写出来。发送前会对照双方最近说过的话，在本地删去重复片段。整条都在复述时，最多再写一次。主动配表情包还有频率和冷却限制。
 
-- **kaju_core**：`senses`（感官）、`heart`（心情）、`memory`（记忆）、`learn`（学习）、`life`（生活）、`voice`（说话），以及 `people.py`（跨平台身份表）和 `body.py`（对宿主框架的接口）
-- **kaju_astr**：`body.py` 接口在 AstrBot 上的实现
-- **plugins**：各功能的 AstrBot 插件，只负责事件钩子，逻辑在 kaju_core
-- **kaju_platforms**：各平台的登录、链接解析、私信收发
+## 还能做什么
 
-各插件的详细设计、配置项和测试说明见 [bot_setup/docs/插件说明.md](bot_setup/docs/插件说明.md)。
+| 功能 | 说明 |
+| --- | --- |
+| [看和听](bot_setup/kaju_core/senses/) | 识别图片和动图，从视频中选帧，听语音和音乐，读文件 |
+| [心情](bot_setup/kaju_core/heart/)与[日常](bot_setup/kaju_core/life/) | 记录关系和喜好的变化，安排日程，写日记 |
+| [学习](bot_setup/kaju_core/learn/) | 从聊天、阅读和视频中整理知识，定期复盘 |
+| [平台接入](bot_setup/kaju_platforms/) | 解析 B 站、抖音链接。配置相应账号和权限后，还能收发私信、浏览 B 站和[发布 QQ 空间说说](bot_setup/plugins/qzone_post/) |
+| [管理工具](bot_setup/README.md#日常维护) | 在 Windows 控制台调节插话频率、管理表情包，用「记忆星海」浏览记忆 |
 
-## 目录结构
+## 运行前
 
-| 路径 | 内容 |
-|---|---|
-| `bot_setup/` | 全部机器人代码：kaju_core、kaju_platforms、kaju_astr、plugins、控制台脚本、tools、tests |
-| `bot_setup/patches/` | 对第三方插件 memorix、meme_manager 的本地补丁 |
-| `local_vision/` | 本地 Ollama 服务（向量模型 bge-m3）的启停脚本 |
+这套代码用于已有的 Windows 环境。先准备 AstrBot v4、QQ、SnowLuma（OneBot v11）和模型服务，再按[部署指南](bot_setup/README.md)备份数据、安装插件。记忆检索默认使用本地 [Infinity](local_embed/runtime.ps1) 做向量计算和重排。
 
-## 运行环境
-
-- Windows 10/11
-- [AstrBot](https://github.com/AstrBotDevs/AstrBot)（aiocqhttp 适配器）和 SnowLuma（OneBot v11 实现）
-- [Ollama](https://ollama.com/)：运行本地向量模型 bge-m3，供长期记忆检索使用
-- 第三方 AstrBot 插件：memorix（长期记忆）、meme_manager（表情包）
-- 大模型 API：对话规划和回复使用兼容 OpenAI 接口的模型服务，图片、视频理解使用 Gemini
-
-## 部署
-
-1. 安装 AstrBot、SnowLuma 和 Ollama，在 AstrBot 中配置 QQ 账号和模型服务。
-2. 准备数据目录 `kaju_data/`（结构见 `kaju_data/README.txt`）：
-   - `accounts/`：模型 API key、B站和抖音登录信息
-   - `self/`：角色数据（人格、记忆、知识等）
-3. 在 `kaju_data/self/people/people.json` 中登记主人的 QQ 号，也可以设置环境变量 `KAJU_OWNER_QQ`。
-4. 部署插件和核心代码：
-
-   ```powershell
-   python bot_setup/tools/botctl.py deploy kaju_core --reload
-   ```
-
-5. 通过控制台 `bot_setup/佳树控制台.vbs` 或 `bot_setup/bot-panel.ps1` 启动。
-
-代码中部分路径按作者本机的 `D:\JiashuBot` 编写，在其他位置部署时需要相应修改。
-
-## 测试
-
-测试不需要机器人运行，AstrBot 由 `bot_setup/tests/stubs` 代替。用 AstrBot 的 venv Python 逐个运行 `bot_setup/tests/test_*.py`：
-
-```powershell
-python -I bot_setup/tests/test_plugins.py
-```
-
-## 不包含的内容
-
-以下内容出于安全、隐私或版权原因不在仓库中：
-
-- API key、账号登录信息和 Cookie
-- 角色的记忆、知识和聊天记录
-- 原作文本
-- 第三方程序和模型文件
+仓库不含账号凭据、聊天记录、角色记忆、原作文本、第三方程序或模型权重。请把私人数据和备份留在本机。
 
 ## 许可
 
-暂未指定开源许可证。在指定之前，代码的所有权利由作者保留。
+这是个人兴趣项目，与原作及其版权方无关。项目暂未指定开源许可证，作者保留所有权利。
