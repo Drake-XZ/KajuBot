@@ -1,12 +1,14 @@
 """Offline checks for native sticker selection, the outgoing chain and the diary."""
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE / "stubs"), str(HERE.parent / "plugins"), str(HERE.parent)]
@@ -15,7 +17,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain  # noqa: E402
 from astrbot.api.message_components import Image  # noqa: E402
 from astrbot.api.provider import LLMResponse, ProviderRequest  # noqa: E402
 from kaju_core.life.diary import Diary  # noqa: E402
-from kaju_core.voice import emoji  # noqa: E402
+from kaju_core.voice import brain, emoji, meme, replyer  # noqa: E402
 from kaju_core.voice.meme import MemeLibrary  # noqa: E402
 from kaju_life.main import KajuLife  # noqa: E402
 from kaju_style.main import KajuStyle  # noqa: E402
@@ -88,6 +90,97 @@ class NativeMemeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(emoji.START, req.system_prompt)
             self.assertIn("happy - 开心", req.system_prompt)
             self.assertEqual("K001 - 熟人玩笑" in req.system_prompt, mode == "replyer")
+            self.assertEqual("建议配图" in req.system_prompt, mode == "replyer")
+
+    async def test_suggestion_goes_through_probability_and_cooldown(self):
+        raw = {"局面": "睡前", "要表达的": ["休息"], "情绪": "平静", "建议配图": "shy"}
+        plan = brain.parse(json.dumps(raw, ensure_ascii=False))
+        self.assertNotIn("表情包", plan)
+        self.assertEqual(plan["建议配图"], "shy")
+
+        async def pick():
+            event = AstrMessageEvent(sender="guest")
+            await self.style._pick_emoji(event, "收到", plan, [])
+            return event.get_extra("_ks_meme_label")
+
+        self.lib.default_prob = 0
+        with patch.object(self.lib._rng, "random", return_value=0.0):
+            self.assertIsNone(await pick())
+        self.lib.default_prob = 1
+        self.assertEqual(await pick(), "shy")
+        self.assertIsNone(await pick())
+        plan["表情包"] = "proud"
+        self.assertEqual(await pick(), "proud")
+
+    async def test_inline_tag_does_not_override_a_planned_reply(self):
+        self.lib.cooldown_seconds = 0
+        self.style.config["rewrite"].update(guard=False, routine="off")
+        self.style._write = AsyncMock(return_value="收到\n[表情:happy]")
+        for percent, fields, expected in (
+            (0, {}, None),
+            (100, {}, "happy"),
+            (0, {"建议配图": "shy"}, None),
+            (100, {"建议配图": "无"}, None),
+            (100, {"建议配图": "&&shy&&"}, "shy"),
+            (0, {"表情包": "&&proud&&", "建议配图": "无"}, "proud"),
+        ):
+            with self.subTest(percent=percent, fields=fields):
+                self.lib.default_prob = percent / 100
+                event = AstrMessageEvent()
+                event.set_extra("_ks_brain", True)
+                event.set_extra("_ks_rw_ctx", ["你好"])
+                resp = LLMResponse(json.dumps({"局面": "问候", **fields}, ensure_ascii=False))
+                await self.style._rewrite_with_selection(event, resp, replyer.SelectionState(), [], 8)
+                self.assertEqual(resp.completion_text, "收到")
+                self.assertEqual(event.get_extra("_ks_meme_label"), expected)
+
+    async def test_comfort_and_skip(self):
+        folder = self.lib.root / "packs" / "demo" / "memes" / "comfort"
+        folder.mkdir()
+        (folder / "hug.png").touch()
+        for n, feeling in enumerate(("心疼对方，想陪着他", "有点担心她，想听她说说", "想安慰他")):
+            event = AstrMessageEvent(sender=f"guest{n}")
+            await self.style._pick_emoji(event, "慢慢说", {"情绪": feeling}, [])
+            self.assertEqual(event.get_extra("_ks_meme_label"), "comfort")
+        for feeling in ("不想安慰他", "担心他不开心", "被安慰到了", "希望他心疼我", "假装心疼他"):
+            self.assertEqual(meme.reaction_category(feeling), "")
+        for suggestion in ("无", "missing", "K999"):
+            event = AstrMessageEvent(sender=suggestion)
+            await self.style._pick_emoji(event, "嗯", {"情绪": "开心", "建议配图": suggestion}, [])
+            self.assertIsNone(event.get_extra("_ks_meme_file"))
+
+    def test_panel_setting_round_trip_in_running_library(self):
+        folder = self.lib.root / "self" / "meme_manager"
+        category = folder / "packs" / "test" / "memes" / "happy"
+        category.mkdir(parents=True)
+        (category / "ok.png").touch()
+        selector = MemeLibrary(folder, cooldown_seconds=0)
+
+        def cli(*args, valid=True):
+            proc = subprocess.run(
+                [sys.executable, "-B", "-I", str(HERE.parent / "tools" / "meme_frequency.py"), *args],
+                env={**os.environ, "KAJU_DATA": str(self.lib.root)}, capture_output=True,
+                encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(proc.returncode == 0, valid, proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertIs(data["ok"], valid)
+            return data.get("percent")
+
+        self.assertEqual(cli("get"), 35)
+        self.assertEqual(cli("set", "0"), 0)
+        with patch.object(selector._rng, "random", return_value=0.0):
+            self.assertIsNone(selector.pick_image("happy", "pguest"))
+            self.assertIsNotNone(selector.pick_image("happy", "pguest", force=True))
+        self.assertEqual(cli("set", "73"), 73)
+        for invalid in ("-1", "101", "0.5", "abc"):
+            cli("set", invalid, valid=False)
+        self.assertEqual(cli("get"), 73)
+        with patch.object(selector._rng, "random", side_effect=[0.729, 0.73, 0.999]):
+            self.assertIsNotNone(selector.pick_image("happy", "pguest"))
+            self.assertIsNone(selector.pick_image("happy", "pguest"))
+            self.assertEqual(cli("set", "100"), 100)
+            self.assertIsNotNone(selector.pick_image("happy", "pguest"))
 
     async def test_auto_is_per_chat_and_uses_existing_selection_limits(self):
         async def pick(group):

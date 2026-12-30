@@ -158,26 +158,37 @@ MEME_ASK = """
 可用分类（分类键 - 用途）：
 {cats}"""
 
+MEME_SUGGEST = """
+没有人点图时，按这次回复的语气判断是否适合配一张图。合适就在 JSON 里写 "建议配图": "分类键"，
+比如安慰对方用 comfort，互道晚安用 goodnight，收到帮助道谢用 gratitude。只选上面的普通分类，别填单张图片编号。
+正经求助、紧急情况、严肃道歉或配图会打断对方时写 "建议配图": "无"。平常没有建议可省略。
+建议是否采用由系统决定，正文不要承诺发图。别把主动建议写进“表情包”字段。"""
 
-def live_system(with_character: bool = False, meme: bool = True, meme_cats: dict | None = None) -> str:
+
+def live_system(with_character: bool = False, meme: bool = True, meme_cats: dict | None = None,
+                *, auto_meme: bool = False) -> str:
     """meme = False：表情包单独挑（emoji.py，rewrite.emoji = "separate"）时，不让大脑写表情包标记；
     给了 meme_cats 就告诉大脑她能发表情包、要发时在 JSON 里写 "表情包"（11-19）。"""
     extra = LIVE_EXTRA if meme else LIVE_EXTRA.replace(MEME_LINE, "")
     if not meme and meme_cats:
         extra += MEME_ASK.format(cats="\n".join(f"  {k} - {v}" for k, v in meme_cats.items()))
+        if auto_meme:
+            extra += MEME_SUGGEST
     return PLAN_BRAIN + (character() if with_character else "") + extra
 
 
-def swap_persona(system_prompt: str, with_character: bool = False, meme: bool = True, meme_cats: dict | None = None) -> str:
+def swap_persona(system_prompt: str, with_character: bool = False, meme: bool = True, meme_cats: dict | None = None,
+                 *, auto_meme: bool = False) -> str:
     """把 AstrBot 人设那一段（“你叫温水佳树……” 和她怎么说话的规矩）换成大脑的要求；别的（安全说明、技能、插件放进来的材料）不动。
     找不到人设那段就把大脑的要求放在最前面。"""
     s = system_prompt or ""
+    instructions = live_system(with_character, meme, meme_cats, auto_meme=auto_meme)
     i = s.find(PERSONA_HEAD)
     if i < 0:
-        return live_system(with_character, meme, meme_cats) + ("\n\n" + s if s else "")
+        return instructions + ("\n\n" + s if s else "")
     m = re.search(r"\n(?:#|【|<!--)", s[i + len(PERSONA_HEAD):])
     j = (i + len(PERSONA_HEAD) + m.start()) if m else -1
-    return s[:i] + "# 你的任务\n\n" + live_system(with_character, meme, meme_cats) + ("\n" + s[j:] if j >= 0 else "")
+    return s[:i] + "# 你的任务\n\n" + instructions + ("\n" + s[j:] if j >= 0 else "")
 
 
 def reference(p: dict) -> str:
@@ -245,6 +256,9 @@ def parse(out: str) -> dict | None:
     meme = str(v.get("表情包") or "").strip().strip("&").strip()
     if meme and meme not in ("无", "不发", "false", "False"):
         plan["表情包"] = meme  # 点名要发的表情包分类（MEME_ASK）；mind._pick_emoji 认
+    suggestion = v.get("建议配图")
+    if isinstance(suggestion, str) and suggestion.strip():
+        plan["建议配图"] = suggestion.strip()
     at = v.get("@") or v.get("艾特") or []
     at = [at] if isinstance(at, str) else at if isinstance(at, list) else []
     at = [str(x).strip().lstrip("@").strip() for x in at]

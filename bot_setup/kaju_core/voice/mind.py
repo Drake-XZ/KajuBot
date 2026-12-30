@@ -331,7 +331,7 @@ class StyleMind:
             sp = brain.adapt_group_notes(sp)  # 插话 / 接着聊的长说明换成一行“这一轮怎么来的”（11-18）
             sp = brain.slim(sp)  # 跟大脑规则重复的“说到做到”几条去掉（11-20）
             req.system_prompt = brain.swap_persona(sp, bool(rcfg.get("brain_character", False)), meme=not separate,
-                                                   meme_cats=meme_cats)
+                                                   meme_cats=meme_cats, auto_meme=rcfg.get("emoji") == "replyer")
             # 更新稳定前缀基线，避免 move_volatile 因人设被替换为大脑任务而 0% 命中
             if hasattr(event, "set_extra") and event.get_extra("_stable_prefix_base") is not None:
                 m_dyn = re.search(r"\n\n【", req.system_prompt)
@@ -928,10 +928,14 @@ class StyleMind:
             # 原生路径接管配图时清空旧 meme_manager 通道，避免同一轮连发两张表情包
             event.set_extra("found_emotions", [])
             event.set_extra("meme_manager_legacy_probability_hit", False)
-            want = str((plan or {}).get("表情包") or "").strip() or inline_cat
+            # 有大脑计划时只有点名配图可跳过频率和冷却。无计划的旧接口仍接受直接点图标签。
+            plan = plan or {}
+            want = str(plan.get("表情包") or "").strip() if plan else inline_cat
             force = bool(want)
             if not force and cleaned and not event.get_extra("_ks_guard_rejected") and not event.get_extra("kaju_style_busy"):
-                want = voice_meme.reaction_category((plan or {}).get("情绪", ""))
+                want = plan.get("建议配图") or inline_cat or voice_meme.reaction_category(plan.get("情绪", ""))
+                if want in ("无", "不发"):
+                    return cleaned
             if want:
                 lib = self._meme_lib()
                 chat_id = f"g{event.get_group_id()}" if event.get_group_id() else f"p{event.get_sender_id()}"
@@ -1398,10 +1402,12 @@ class StyleMind:
         if late > 0 and arrived and time.time() - arrived > late:
             self.log.info(f"kaju_style: 写的这层跳过（这条已经等了 {time.time() - arrived:.0f}s，先快点回）")
             return
-        draft, tags = rewrite.split_tags(getattr(resp, "completion_text", "") or "")
         title = event.get_extra("_ks_rw_title") or ""
         kind = "群聊" if event.get_group_id() else "私聊"
         brain_turn = bool(event.get_extra("_ks_brain"))
+        raw = getattr(resp, "completion_text", "") or ""
+        # 原生选图直接解析 JSON，不能把字段里的 &&分类&& 拆出来贴回正文。
+        draft, tags = (raw, []) if brain_turn and cfg.get("emoji") == "replyer" else rewrite.split_tags(raw)
         plan = None
         if brain_turn:  # 主模型这一轮当的是大脑：回来的应该是 JSON 指导（brain.py）
             plan = brain.parse(draft)

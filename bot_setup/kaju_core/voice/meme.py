@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+DEFAULT_AUTO_PERCENT = 35
+FREQUENCY_FILE = "auto_frequency.json"
 _INLINE_TAG = re.compile(
     r"(?i)(?:\[(?:表情包?|sticker|meme|emoji)\s*[：:]\s*([^\]]{1,30})\s*\]|&&([^&\n]{1,30})&&)"
 )
@@ -31,6 +33,12 @@ _REACTIONS = (
 
 def reaction_category(emotion: str) -> str:
     """Use only this turn's planned reaction. Avoid negated or mixed signals."""
+    # 安慰的是对方。仅凭“担心”或“被安慰”不判断配图，也不从对话正文猜。
+    if isinstance(emotion, str) and re.search(
+        r"心疼(?:他|她|你|对方|兄长)|想(?:安慰|陪陪|抱抱)(?:他|她|你|对方|兄长)"
+        r"|担心(?:他|她|你|对方|兄长).{0,8}想(?:陪|听|抱)", emotion
+    ) and not re.search(r"不|没|假装|希望|想让|被|但是|开心|高兴|得意|生气|紧急|危险", emotion):
+        return "comfort"
     if not isinstance(emotion, str) or re.search(
         r"不|没|难过|失落|委屈|生气|担心|安慰|道歉|低落|勉强|伤心|害怕|假装|想让|希望", emotion
     ):
@@ -39,6 +47,18 @@ def reaction_category(emotion: str) -> str:
         if any(cue in emotion for cue in cues):
             return category
     return ""
+
+
+def auto_percent(root: Path) -> int | None:
+    """Read the panel setting at selection time. A missing file keeps the library default."""
+    try:
+        raw = json.loads((root / FREQUENCY_FILE).read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    value = raw.get("percent") if isinstance(raw, dict) else None
+    if type(value) is not int or not 0 <= value <= 100:
+        raise ValueError("主动配图频率必须是 0 到 100 的整数")
+    return value
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -76,7 +96,7 @@ class MemeLibrary:
     """Direct local meme selector with alias mapping, per-chat cooldown, and recent de-dup."""
 
     def __init__(self, root: str | os.PathLike[str] | None = None, *, cooldown_seconds: float = 45.0,
-                 default_prob: float = 0.35, recent_window: int = 8):
+                 default_prob: float = DEFAULT_AUTO_PERCENT / 100, recent_window: int = 8):
         if root is None:
             from kaju_core import paths
             root = paths.self_dir("meme_manager")
@@ -233,7 +253,12 @@ class MemeLibrary:
         if not force:
             if now - self._last_sent.get(chat_id, 0.0) < self.cooldown_seconds:
                 return None
-            if self._rng.random() > self.default_prob:
+            try:
+                percent = auto_percent(self.root)
+            except (OSError, ValueError):
+                return None  # 设置异常时不主动发，也不影响正文或明确点图。
+            probability = self.default_prob if percent is None else percent / 100
+            if self._rng.random() >= probability:
                 return None
         recent = self._recent.setdefault(chat_id, deque(maxlen=self._recent_window))
         fresh = [p for p in pool if str(p) not in recent]

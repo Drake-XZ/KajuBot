@@ -1685,6 +1685,32 @@ $script:Token = $null
 Set-ReplyChance $Chance
 '@
 
+# 表情频率单独读写，保存时可能需要备份，不能阻塞 UI 或混入每 3 秒的状态轮询。
+$MemeFrequencyTool = Join-Path $PSScriptRoot 'tools\meme_frequency.py'
+$MemeFrequencyBody = @'
+$ErrorActionPreference = 'Stop'
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = Join-Path $AstrInstance 'venv\Scripts\python.exe'
+$cmd = if ($null -eq $Chance) { 'get' } else { 'set ' + [int]$Chance }
+$psi.Arguments = '-B -I -X utf8 "' + $PyArgs + '" ' + $cmd
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+$psi.RedirectStandardOutput = $true
+$psi.RedirectStandardError = $true
+$psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+$proc = [Diagnostics.Process]::Start($psi)
+try {
+    [void]$proc.StandardError.ReadToEndAsync()
+    $result = $proc.StandardOutput.ReadToEnd() | ConvertFrom-Json
+    $proc.WaitForExit()
+    if ($result.error) { throw [string]$result.error }
+    if ($proc.ExitCode -ne 0 -or $result.ok -ne $true -or [string]$result.percent -notmatch '^([0-9]{1,2}|100)$') {
+        throw '未收到有效的频率设置。'
+    }
+    [pscustomobject]@{ Percent = [int]$result.percent }
+} finally { $proc.Dispose() }
+'@
+
 # 一键启动 / 停止（逻辑在上面的 Start-Bot / Stop-Bot）
 $StartBody = @'
 $ErrorActionPreference = 'Continue'
@@ -1908,15 +1934,32 @@ $btnPause.Enabled = $false
 
 $chanceCard.Controls.AddRange(@($cTitle, $cHint, $cSec, $cValue, $cTrack, $btnChance, $cStatus, $cDiv, $qHint, $qChip, $qStatus, $btnPause))
 
-# ===== 右下：加表情包（查看 / 删除 / 改分类 / 回收站在「表情包管理」窗口里） =====
+# ===== 右下：表情包使用频率和添加图片 =====
 $memeCard = New-Card 436 332 400 372
-$eTitle = New-Label '加表情包' 22 16 160 26 (Fnt 11.5 'Bold') $Pal.Text
-$eHint  = New-Label '' 22 42 356 20 (Fnt 9) $Pal.Muted
-$eHint.AutoEllipsis = $true
-$btnManage = New-Button '管理全部 · 回收站 →' 216 12 162 30 'ghost' 8.5
+$eTitle = New-Label '表情包' 22 9 64 28 (Fnt 11.5 'Bold') $Pal.Text
+$mfStatus = New-Label '读取中…' 88 10 126 26 (Fnt 8.5) $Pal.Muted
+$mfStatus.AutoEllipsis = $true
+$btnManage = New-Button '管理全部 · 回收站 →' 216 8 162 30 'ghost' 8.5
+
+$mfTitle = New-Label '主动配图' 22 40 60 30 (Fnt 9.5 'Bold') $Pal.Sub
+$mfSlider = New-Object JiashuUi.Slider
+$mfSlider.Location = Pt 84 40
+$mfSlider.Size = Sz 162 30
+$mfSlider.AccessibleName = '主动配图频率'
+$mfInput = New-Object System.Windows.Forms.TextBox
+$mfInput.Location = Pt 250 43
+$mfInput.Width = Px 46
+$mfInput.Font = Fnt 10 'Bold'
+$mfInput.TextAlign = 'Center'
+$mfInput.AccessibleName = '主动配图百分比，0 到 100 的整数'
+$mfUnit = New-Label '%' 298 40 19 30 (Fnt 9.5) $Pal.Sub
+$mfSave = New-Button '保存' 319 40 59 30 'primary' 9
+foreach ($control in @($mfTitle, $mfSlider, $mfInput, $mfUnit)) {
+    $tips.SetToolTip($control, "拖动滑块或输入 0 到 100 的整数，点保存。`r`n私聊和群聊都适用，只有场景合适才会配图，同一会话间隔至少 45 秒。`r`n0% 关闭主动配图，点名要表情包仍可发送。")
+}
 
 $addPane = New-Object JiashuUi.Card
-$addPane.Location = Pt 1 68
+$addPane.Location = Pt 1 74
 $addPane.Size = Sz 398 290
 $addPane.Radius = 0
 $addPane.Fill = $Pal.Card
@@ -2007,7 +2050,7 @@ $btnAdd = New-Button '添加到表情包' 21 248 356 40 'primary' 10.5
 $btnAdd.Radius = Px 20
 
 $addPane.Controls.AddRange(@($drop, $btnPick, $btnClear, $eCount, $catLabel, $combo, $catDesc, $btnNewCat, $btnEditCat, $btnAdd))
-$memeCard.Controls.AddRange(@($eTitle, $eHint, $btnManage, $addPane))
+$memeCard.Controls.AddRange(@($eTitle, $mfStatus, $btnManage, $mfTitle, $mfSlider, $mfInput, $mfUnit, $mfSave, $addPane))
 
 $form.Controls.AddRange(@($botCard, $chanceCard, $memeCard))
 
@@ -2350,6 +2393,92 @@ $btnPause.Add_Click({
 $tips.SetToolTip($qHint, '暂停期间她在群里一句都不说：被 @、聪明插话、刷完视频回群里汇报、私聊里让她去群里发消息，都会停。群聊记录照样记。机器人没开时也能改，下次启动照样生效。')
 Update-QuietView
 
+# 主动配图跟群聊接话分开。只有用户按「保存」或回车才会写入。
+$script:MfSaved = $null
+$script:MfBusy = $false
+$script:MfSyncing = $false
+$script:MfError = ''
+
+function Update-MemeFrequency {
+    $loaded = $null -ne $script:MfSaved
+    $valid = $mfInput.Text -match '^([0-9]{1,2}|100)$'
+    $changed = $valid -and ([int]$mfInput.Text -ne $script:MfSaved)
+    $mfSlider.Enabled = $mfInput.Enabled = $loaded -and -not $script:MfBusy
+    $mfSave.Enabled = -not $script:MfBusy -and ($changed -or (-not $loaded -and $script:MfError))
+    $mfSave.Text = if ($script:MfError) { '重试' } else { '保存' }
+    $mfInput.ForeColor = if ($loaded -and -not $valid) { $Pal.RedText } else { $Pal.Text }
+    $mfStatus.ForeColor = $Pal.Muted
+    if ($script:MfError) {
+        $mfStatus.Text = if ($loaded) { '保存失败' } else { '读取失败' }
+        $mfStatus.ForeColor = $Pal.RedText
+    } elseif (-not $loaded) {
+        $mfStatus.Text = '读取中…'
+    } elseif ($script:MfBusy) {
+        $mfStatus.Text = '正在保存…'
+    } elseif (-not $valid) {
+        $mfStatus.Text = '请输入 0 到 100 的整数'
+        $mfStatus.ForeColor = $Pal.RedText
+    } elseif ($changed) {
+        $mfStatus.Text = "未保存 · 当前 $($script:MfSaved)%"
+        $mfStatus.ForeColor = $Pal.AmberText
+    } elseif ($script:MfSaved -eq 0) {
+        $mfStatus.Text = '已关闭主动配图'
+    } else {
+        $mfStatus.Text = "已保存 $($script:MfSaved)%"
+        $mfStatus.ForeColor = $Pal.GreenText
+    }
+    $tips.SetToolTip($mfStatus, $mfStatus.Text + ' ' + $script:MfError)
+    $tips.SetToolTip($mfSave, $script:MfError)
+}
+
+function Start-MemeFrequency {
+    if ($script:MfBusy) { return }
+    $pct = $null
+    if ($null -ne $script:MfSaved) {
+        if (-not $mfSave.Enabled) { return }
+        $pct = $mfSlider.Value
+    }
+    $script:MfBusy = $true
+    $script:MfError = ''
+    Update-MemeFrequency
+    Start-Work $MemeFrequencyBody @{ PyArgs = $MemeFrequencyTool; Chance = $pct } {
+        param($result, $err)
+        $script:MfBusy = $false
+        if ($err -or $null -eq $result) {
+            $script:MfError = if ($err) { [string]$err } else { '没有返回结果' }
+        } else {
+            $script:MfSaved = $result.Percent
+            $script:MfSyncing = $true
+            try {
+                $mfSlider.Value = $result.Percent
+                $mfInput.Text = [string]$result.Percent
+            } finally { $script:MfSyncing = $false }
+        }
+        Update-MemeFrequency
+    }
+}
+
+$mfSlider.Add_ValueChanged({
+    if (-not $script:MfSyncing) { $mfInput.Text = [string]$mfSlider.Value }
+})
+$mfInput.Add_TextChanged({
+    if ($script:MfSyncing) { return }
+    $script:MfError = ''
+    if ($mfInput.Text -match '^([0-9]{1,2}|100)$') {
+        $script:MfSyncing = $true
+        try { $mfSlider.Value = [int]$mfInput.Text } finally { $script:MfSyncing = $false }
+    }
+    Update-MemeFrequency
+})
+$mfInput.Add_KeyDown({
+    param($sender, $e)
+    if ($e.KeyCode -eq 'Enter') {
+        $e.SuppressKeyPress = $true
+        Start-MemeFrequency
+    }
+})
+$mfSave.Add_Click({ Start-MemeFrequency })
+
 # =====================================================================
 #  表情包：选图 / 拖图 / 上传
 # =====================================================================
@@ -2395,7 +2524,6 @@ function Update-PackInfo {
     $total = 0
     foreach ($v in $script:Counts.Values) { $total += [int]$v }
     $script:PackTotal = $total
-    Update-Hint
     $cat = [string]$combo.SelectedItem
     $desc = $catDescMap[$cat]
     $n = $script:Counts[$cat]
@@ -2482,7 +2610,7 @@ function Remove-SelectedFiles {
 }
 
 function Reset-EmptyState {
-    Set-EmptyState '+' 'accent' '把图片拖到这里' '或者点这里选择图片（可以多选）'
+    Set-EmptyState '+' 'accent' '把图片拖到这里' "也可以点击多选，再选分类添加。`r`n支持 PNG、JPG、GIF 和 WebP"
 }
 
 function Open-Picker {
@@ -2571,10 +2699,6 @@ $btnAdd.Add_Click({
 # =====================================================================
 #  表情包：分类小窗口 + 打开「表情包管理」
 # =====================================================================
-
-function Update-Hint {
-    $eHint.Text = '拖进来 → 选分类 → 添加。支持 png / jpg / gif / webp。'
-}
 
 function Set-SegStyle($pill, [bool]$on) {
     if ($on) {
@@ -2799,6 +2923,7 @@ $form.Add_Shown({
     $script:ShownAt = Get-Date
     $workTimer.Start()
     $pollTimer.Start()
+    Start-MemeFrequency
     Start-Poll
     if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
     $form.Activate()
@@ -2809,7 +2934,7 @@ $form.Add_FormClosing({
 })
 
 Reset-EmptyState
-Update-Hint
+Update-MemeFrequency
 Update-BotView
 Update-PackInfo
 Update-ChanceView

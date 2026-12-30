@@ -7,7 +7,17 @@ $panel = Join-Path $PSScriptRoot '..\bot-panel.ps1'
 $text = [IO.File]::ReadAllText($panel, [Text.Encoding]::UTF8)
 $m = [regex]::Match($text, "(?s)\`$Core = @'\r?\n(.*?)\r?\n'@")
 if (-not $m.Success) { Write-Output 'FAIL: 找不到 $Core'; exit 1 }
-. ([scriptblock]::Create($m.Groups[1].Value))
+# 只加载被测函数，跳过对本机账户配置和 AstrBot 实例的查找。
+$defs = ([scriptblock]::Create($m.Groups[1].Value)).Ast.EndBlock.Statements | Where-Object {
+    $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $_.Name -in 'Start-Bot', 'Test-ModelReady', 'Get-QqReason', 'Get-ResultText'
+}
+. ([scriptblock]::Create(($defs.Extent.Text -join [Environment]::NewLine)))
+$Port = 6185
+$WsPort = 6199
+$LumaPort = 5099
+$ModelPort = 7997
+$BotUin = 'test'
 
 $script:Fail = 0
 function Expect([string]$label, $got, $want) {
@@ -15,9 +25,15 @@ function Expect([string]$label, $got, $want) {
 }
 
 # ---- 假环境：$F 描述一种情况 ----
-$VisionScript = 'Z:\no-such\runtime.ps1'
+function Test-Path { return $false }
 function Write-Log([string]$msg) { $script:Log += $msg }
 function Set-Phase([string]$phase, [string]$detail = '') { $script:Phases += $phase }
+function Invoke-RestMethod {
+    if (-not $script:F.ModelUp) { throw 'offline' }
+    $models = @(@{ id = 'BAAI/bge-m3' })
+    if (-not $script:F.EmbeddingOnly) { $models += @{ id = 'BAAI/bge-reranker-v2-m3' } }
+    return @{ data = $models }
+}
 function Get-BotState {
     $s = $script:F.Initial
     return [pscustomobject]@{ Astr = $s.Astr; Model = $s.Model; Ready = ($s.Astr -and $s.Model); Luma = $s.Luma; BotQq = $false
@@ -66,7 +82,7 @@ Expect 'needlogin: Code' $x.R.Code 'core'
 Expect 'needlogin: QqCode' $x.R.QqCode 'needlogin'
 Expect 'needlogin: window shown' $script:Shown $true
 Expect 'needlogin: tone' $x.T.Tone 'amber'
-Expect 'needlogin: title' $x.T.Title '上线了（QQ 没连上）'
+Expect 'needlogin: title' $x.T.Title 'QQ 未连接'
 Expect 'needlogin: no adapter wait' $script:LinkTries 0
 
 # 3. SnowLuma 起不来：不等 QQ，她照样上线
@@ -91,11 +107,17 @@ Expect 'astrfail: Code' $x.R.Code 'astrfail'
 Expect 'astrfail: QQ untouched' ($script:Started -contains 'QQ') $false
 Expect 'astrfail: tone' $x.T.Tone 'red'
 
-# 6. 本地模型没起来：她算上线但说不了话，提示里要说明
+# 6. 本地模型没就绪时，QQ 可独立连上，不能把整套服务报成就绪。
 $x = Run @{ Initial = $down; AstrUp = $true; ModelUp = $false; LumaUp = $true; Login = 'online'; LinkAfter = 1 }
-Expect 'nomodel: Ok' $x.R.Ok $true
+Expect 'nomodel: Ok' $x.R.Ok $false
+Expect 'nomodel: Code' $x.R.Code 'model_pending'
 Expect 'nomodel: tone' $x.T.Tone 'amber'
-Expect 'nomodel: mentions model' ($x.T.Detail -like '*记忆模型*') $true
+Expect 'nomodel: title' $x.T.Title '记忆模型未就绪'
+Expect 'nomodel: mentions QQ and port' ($x.T.Detail -like '*QQ 已连接*7997*') $true
+
+$x = Run @{ Initial = $down; AstrUp = $true; ModelUp = $true; EmbeddingOnly = $true; LumaUp = $true; Login = 'online'; LinkAfter = 1 }
+Expect 'missing reranker: Code' $x.R.Code 'model_pending'
+Expect 'missing reranker: Ok' $x.R.Ok $false
 
 # 7. 她本人已经在线、只缺 QQ（看门狗 / 「连 QQ」按钮）：不重启 AstrBot，只补 QQ
 $x = Run @{ Initial = @{ Astr = $true; Model = $true; Luma = $true; Running = $false }; AstrUp = $true; ModelUp = $true; LumaUp = $true; Login = 'online'; LinkAfter = 1 }
@@ -108,7 +130,7 @@ Expect 'already: Code' $x.R.Code 'already'
 Expect 'already: nothing started' $script:Started.Count 0
 
 # 9. 停止的结果文字
-$t = Get-ResultText ([pscustomobject]@{ Kind = 'stop'; Ok = $false; State = [pscustomobject]@{ Astr = $false; Model = $true; Luma = $false; BotQq = $true } })
+$t = Get-ResultText ([pscustomobject]@{ Kind = 'stop'; Ok = $false; State = [pscustomobject]@{ Astr = $false; Model = $false; ModelPortOpen = $true; Luma = $false; BotQq = $true } })
 Expect 'stop leftover text' ($t.Detail -like '*记忆模型、小号 QQ*') $true
 
 if ($script:Fail) { Write-Output "panel start tests: $($script:Fail) FAILED"; exit 1 }
