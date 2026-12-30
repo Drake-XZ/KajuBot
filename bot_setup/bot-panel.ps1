@@ -172,9 +172,18 @@ function Wait-AstrPortsFree([int]$seconds = 20) {
 
 # 她本人 = AstrBot + 本地模型（便携 Ollama，记忆向量和看图后备在上面）。QQ 只是聊天渠道之一：
 # 没登录 QQ 她照样在线，B站 / 抖音私信照常回（2026-11-13 起私信不靠 QQ 客户端）。
+function Test-ModelReady {
+    try {
+        $models = Invoke-RestMethod -Uri "http://127.0.0.1:$ModelPort/models" -TimeoutSec 2 -ErrorAction Stop
+        $ids = @($models.data | ForEach-Object { $_.id })
+        return ($ids -contains 'BAAI/bge-m3' -and $ids -contains 'BAAI/bge-reranker-v2-m3')
+    } catch { return $false }
+}
+
 function Get-BotState {
     $astr = Test-Port $Port
-    $model = Test-Port $ModelPort
+    $modelPortOpen = Test-Port $ModelPort
+    $model = $modelPortOpen -and (Test-ModelReady)
     $luma = Test-Port $LumaPort
     $qq   = (Get-BotQq).Count -gt 0
     $uin  = if ($qq -and $luma) { Get-BotLoginUin } else { $null }
@@ -184,6 +193,7 @@ function Get-BotState {
     return [pscustomobject]@{
         Astr    = $astr
         Model   = $model
+        ModelPortOpen = $modelPortOpen
         Ready   = ($astr -and $model)                    # 她本人在线（不看 QQ）
         Luma    = $luma
         BotQq   = $qq
@@ -191,7 +201,7 @@ function Get-BotState {
         Linked  = $linked                               # QQ 消息真的能进到 AstrBot
         QqOk    = $linked                               # QQ 这条渠道通了
         Running = ($astr -and $model -and $luma -and $online -and $linked)   # 全部都在（QQ 看门狗用这个判断要不要重连）
-        Any     = ($astr -or $wsHeld -or $luma -or $qq -or $model)   # 有任何一部分在跑
+        Any     = ($astr -or $wsHeld -or $luma -or $qq -or $modelPortOpen)   # 有任何一部分在跑
         BotVer  = (Get-QqVersion $BotDir)
     }
 }
@@ -443,14 +453,14 @@ function Start-Bot {
     }
 
     # 4. 小号 QQ（可选）
-    Set-Phase 'qq' '她已经上线了，正在连 QQ…'
+    Set-Phase 'qq' 'AstrBot 已启动，正在连 QQ…'
     $qq = 'online'
     if (-not (Wait-Port $LumaPort 40)) {
         Write-Log 'SnowLuma did not open port 5099'
         $qq = 'lumafail'
     } elseif ((Get-BotLoginUin) -ne $BotUin) {
         if ((Get-BotQq).Count -eq 0) {
-            Set-Phase 'qq' '她已经上线了，正在打开小号 QQ…'
+            Set-Phase 'qq' 'AstrBot 已启动，正在打开小号 QQ…'
             $pos = Start-BotQq
         } else {
             $pos = @{ File = (Get-LumaLogPos).File; Pos = 0 }
@@ -504,9 +514,10 @@ function Start-Bot {
         if (-not $linked) { $qq = 'adapterfail' }
     }
 
-    $code = if ($qq -eq 'online') { 'online' } else { 'core' }
-    Write-Log ("start finished: ok=True code=$code qq=$qq model=$modelOk")
-    return [pscustomobject]@{ Kind = 'start'; Ok = $true; Code = $code; QqCode = $qq; Model = $modelOk; Update = $upd; Uin = $BotUin }
+    $modelOk = Test-ModelReady
+    $code = if (-not $modelOk) { 'model_pending' } elseif ($qq -eq 'online') { 'online' } else { 'core' }
+    Write-Log ("start finished: ok=$modelOk code=$code qq=$qq model=$modelOk")
+    return [pscustomobject]@{ Kind = 'start'; Ok = $modelOk; Code = $code; QqCode = $qq; Model = $modelOk; Update = $upd; Uin = $BotUin }
 }
 
 # 一键停止：小号 QQ、SnowLuma、AstrBot、本地模型全关（AstrBot 先关，不然它的插件会把本地模型又拉起来）
@@ -543,7 +554,7 @@ function Stop-Bot {
         Stop-ByPort $LumaPort 'SnowLuma'
         Stop-ByPort $Port 'AstrBot'
         Stop-ByPort $WsPort 'AstrBot adapter'
-        if ($s.Model -and (Test-Path -LiteralPath $VisionScript)) { try { & $VisionScript -Action Stop | Out-Null } catch { } }
+        if ($s.ModelPortOpen -and (Test-Path -LiteralPath $VisionScript)) { try { & $VisionScript -Action Stop | Out-Null } catch { } }
         Start-Sleep -Seconds 2
         $s = Get-BotState
     }
@@ -573,21 +584,26 @@ function Get-ResultText($r) {
         else {
             $left = @()
             if ($r.State.Astr) { $left += 'AstrBot' }
-            if ($r.State.Model) { $left += '记忆模型' }
+            if ($r.State.ModelPortOpen) { $left += '记忆模型' }
             if ($r.State.Luma) { $left += 'SnowLuma' }
             if ($r.State.BotQq) { $left += '小号 QQ' }
             $t = '没停干净'; $d = "还在运行：$($left -join '、')。再点一次「全部关掉」，或看开关日志。"; $tone = 'red'
         }
     } else {
-        $noModel = if ($r.Ok -and -not $r.Model) { ' 不过记忆模型（infinity-emb 7997）没开，她能说话但想不起以前的事；看看 local_embed\runtime.ps1 -Action Status。' } else { '' }
         switch ($r.Code) {
             'already'  { $t = '她已经在线了'; $d = '她本人和 QQ 都在跑。'; $tone = 'green' }
-            'online'   { $t = '上线了'; $d = 'QQ 群聊 / 私聊、B站和抖音私信都能回。'; $tone = 'green' }
-            'core'     { $t = '上线了（QQ 没连上）'; $d = "她在线，B站 / 抖音私信照常回；QQ 这边：$(Get-QqReason $r.QqCode)。QQ 掉线时看门狗每 3 分钟会自动重连，也可以点「补连 QQ」。"; $tone = 'amber' }
+            'online'   { $t = '佳树在线'; $d = 'AstrBot 和记忆模型已就绪，QQ 已连接。B站和抖音未检测。'; $tone = 'green' }
+            'core'     { $t = 'QQ 未连接'; $d = "AstrBot 和记忆模型已就绪。QQ：$(Get-QqReason $r.QqCode)。"; $tone = 'amber' }
+            'model_pending' { $t = '记忆模型未就绪'; $d = '请检查本地向量和重排服务（7997）。'; $tone = 'amber' }
             'astrfail' { $t = 'AstrBot 没起来'; $d = '3 分钟内没等到 AstrBot（6185 端口），她没上线。看看 core\logs\stdout.log。'; $tone = 'red' }
             default    { $t = '启动失败'; $d = "结果：$($r.Code)。详情见开关日志。"; $tone = 'red' }
         }
-        if ($noModel) { $d += $noModel; if ($tone -eq 'green') { $tone = 'amber' } }
+        if ($r.Code -in 'online','core','already','model_pending' -and -not $r.Model) {
+            $t = '记忆模型未就绪'
+            $qqState = if ($r.QqCode -eq 'online') { 'QQ 已连接' } else { 'QQ 未连接' }
+            $d = "AstrBot 已启动，$qqState。请检查本地向量和重排服务（7997）。"
+            $tone = 'amber'
+        }
         if ($r.Update) {
             if ($r.Update.Updated) { $d += " 小号 QQ 已从 $($r.Update.From) 升级到 $($r.Update.To)。" }
             if ($r.Update.Failed) { $d += ' ' + $r.Update.Failed }
@@ -1803,8 +1819,8 @@ $bSub.AutoEllipsis = $true
 $rKeys = @('她本人', '记忆模型', 'QQ 小号')
 $rTips = @(
     "AstrBot（127.0.0.1:$Port）：她本人，开着她才会说话",
-    "本地向量服务（infinity-emb 127.0.0.1:$ModelPort）：bge-m3 + bge-reranker-v2-m3；没开她想不起以前的事",
-    "小号 $BotUin 经 SnowLuma 连进来；没连上不影响 B站 / 抖音私信，掉线看门狗每 3 分钟自动重连"
+    "本地向量服务（infinity-emb 127.0.0.1:$ModelPort）：bge-m3 + bge-reranker-v2-m3；两者都加载后才显示就绪",
+    "小号 $BotUin 经 SnowLuma 连进来；掉线看门狗每 3 分钟自动重连"
 )
 $chips = @()
 for ($i = 0; $i -lt 3; $i++) {
@@ -1846,7 +1862,7 @@ $div1 = New-Divider 30 176 752
 $div1.BackColor = $Pal.HeroLine
 
 $mTitle  = New-Label '' 30 184 752 20 (Fnt 9.5 'Bold') $Pal.Text
-$DefaultBotHint = '「上线」先开她本人（AstrBot + 记忆模型），就绪就算上线，再顺带连 QQ；QQ 没登录不影响 B站 / 抖音私信。「下线」全部关掉，她不回话、也不烧 token。'
+$DefaultBotHint = '「上线」会检查 AstrBot、记忆模型和 QQ 连接。B站和抖音私信未检测。'
 $mDetail = New-Label $DefaultBotHint 30 204 752 34 (Fnt 8.5) $Pal.Sub 'TopLeft'
 $mDetail.AutoEllipsis = $true
 $mTip = New-Object System.Windows.Forms.ToolTip
@@ -2065,13 +2081,13 @@ function Update-BotView {
         Set-Power 'busy' '读取中…'
         Set-Second ''
     } elseif ($st.Ready -and $st.QqOk) {
-        Set-Hero 'green' $true '佳树在线' 'QQ 群聊 / 私聊、B站和抖音私信都能回'
+        Set-Hero 'green' $true '佳树在线' 'QQ 已连接。B站和抖音未检测'
         Set-Power 'off'
         Set-Second ''
     } elseif ($st.Ready) {
         # 她本人在线，只是 QQ 这条渠道没通：照样算在线，多一个「补连 QQ」
         $why = if (-not $st.Luma) { 'SnowLuma 没开' } elseif (-not $st.BotQq) { '小号 QQ 没开' } elseif (-not $st.Online) { '小号没登录' } else { 'QQ 消息收不到' }
-        Set-Hero 'green' $true '佳树在线' "QQ 没连上（$why），B站 / 抖音私信照常回"
+        Set-Hero 'amber' $false 'QQ 未连接' "QQ 未连接（$why）。B站和抖音未检测"
         Set-Power 'off'
         Set-Second 'qq'
     } elseif ($st.Any) {
@@ -2089,7 +2105,7 @@ function Update-BotView {
 
     if ($null -ne $st) {
         if ($st.Astr) { Set-Chip $chipAstr 'ok' '在线' } else { Set-Chip $chipAstr 'off' '没开' }
-        if ($st.Model) { Set-Chip $chipModel 'ok' '开着' } else { Set-Chip $chipModel 'off' '没开' }
+        if ($st.Model) { Set-Chip $chipModel 'ok' '已就绪' } else { Set-Chip $chipModel 'warn' '未就绪' }
         if ($st.QqOk) { Set-Chip $chipQq 'ok' '已连上' }
         elseif ($st.Online) { Set-Chip $chipQq 'warn' '收不到' }
         elseif ($st.BotQq) { Set-Chip $chipQq 'warn' '没登录' }
@@ -2109,6 +2125,13 @@ function Start-Poll {
         param($r, $err)
         $script:Polling = $false
         if ($err -or $null -eq $r) { return }
+        if ($script:LastStartCode -and -not $script:BotBusy) {
+            $current = if (-not $r.Astr) { 'astrfail' } elseif (-not $r.Model) { 'model_pending' } elseif ($r.QqOk) { 'online' } else { 'core' }
+            if ($current -ne $script:LastStartCode) {
+                Show-BotMessage '' '' $Pal.Text
+                $script:LastStartCode = ''
+            }
+        }
         $script:BotState = $r
         if ($r.Counts -is [hashtable]) { $script:Counts = $r.Counts }
         $script:ChanceLoaded = $true
@@ -2130,6 +2153,7 @@ function Start-Poll {
 function Invoke-BotAction([string]$body, [string]$kind = 'start') {
     if ($script:BotBusy) { return }
     $script:BotBusy = 'checking'
+    $script:LastStartCode = ''
     $script:BotBusyKind = $kind
     $script:Sync.Phase = ''
     $script:Sync.Detail = ''
@@ -2144,6 +2168,9 @@ function Invoke-BotAction([string]$body, [string]$kind = 'start') {
         } else {
             $color = switch ($r.Tone) { 'green' { $Pal.GreenText } 'amber' { $Pal.AmberText } default { $Pal.RedText } }
             if ($r.Kind -eq 'stop' -and $r.Ok) { $color = $Pal.Sub }   # 好好下线了不算出错，不用红字
+            if ($r.Kind -eq 'start') {
+                $script:LastStartCode = if ($r.Code -eq 'already') { 'online' } else { $r.Code }
+            }
             Show-BotMessage $r.Title $r.Detail $color
         }
         Update-BotView

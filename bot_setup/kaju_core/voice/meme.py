@@ -91,6 +91,7 @@ class MemeLibrary:
         self._catalog: dict[str, str] = {}
         self._aliases: dict[str, str] = {}
         self._files: dict[str, list[Path]] = {}
+        self._specific: dict[str, bool] = {}  # 指定图编号 -> 是否只给兄长私聊
 
     def _signature(self) -> tuple:
         keys = []
@@ -116,23 +117,26 @@ class MemeLibrary:
         }
 
         reg = _read_json(self.root / "registry.json", {})
-        enabled_packs = [
-            str(p["id"])
+        installed = {
+            str(p["id"]): bool(p.get("enabled", True))
             for p in (reg.get("installed_packs") or [])
-            if isinstance(p, dict) and p.get("enabled", True) and p.get("id")
-        ]
+            if isinstance(p, dict) and p.get("id")
+        }
         rules = _read_json(self.root / "selection_rules.json", {})
         ordered_packs: list[str] = []
         for r in rules.get("rules") or []:
             if isinstance(r, dict) and r.get("scope") == "default":
                 ordered_packs.extend(str(pid) for pid in (r.get("pack_ids") or []) if pid)
-        pack_order = list(dict.fromkeys([*ordered_packs, *enabled_packs]))
+        pack_order = list(dict.fromkeys([*ordered_packs, *installed]))
         if not pack_order and (self.root / "packs").is_dir():
             pack_order = sorted(p.name for p in (self.root / "packs").iterdir() if p.is_dir())
 
         catalog: dict[str, str] = {}
         files: dict[str, list[Path]] = {}
+        specific: dict[str, tuple[Path, str, bool]] = {}
         for pid in pack_order:
+            if not installed.get(pid, True):
+                continue  # 停用优先于尚未更新的默认顺序
             pdir = self.root / "packs" / pid
             if not pdir.is_dir():
                 continue
@@ -144,6 +148,16 @@ class MemeLibrary:
                     desc = str(meta.get("description") or "") if isinstance(meta, dict) else str(meta or "")
                     if canon not in catalog and desc:
                         catalog[canon] = desc
+            # 限定场景图单独存放，不让旧插件从 memes/ 随机抽到。只认清单点名的文件。
+            entries = manifest.get("specific") if isinstance(manifest, dict) else None
+            folder = pdir / "specific"
+            if isinstance(entries, dict) and folder.is_dir():
+                for image in sorted(folder.iterdir()):
+                    meta = entries.get(image.stem)
+                    if not isinstance(meta, dict) or not meta.get("description"):
+                        continue
+                    if image.suffix.lower() in IMAGE_EXTS and image.is_file():
+                        specific.setdefault(image.stem, (image, str(meta["description"]), bool(meta.get("owner_private"))))
             memes_dir = pdir / "memes"
             if not memes_dir.is_dir():
                 continue
@@ -155,6 +169,13 @@ class MemeLibrary:
                 if imgs:
                     files.setdefault(canon, []).extend(imgs)
                     catalog.setdefault(canon, canon)
+        self._specific = {}
+        for key, (image, desc, owner_private) in specific.items():
+            if key in files or key in self._aliases:
+                continue
+            files[key] = [image]
+            catalog[key] = desc
+            self._specific[key] = owner_private
         self._catalog = {k: v for k, v in catalog.items() if k in files}
         self._files = files
 
@@ -173,6 +194,10 @@ class MemeLibrary:
     def categories(self) -> dict[str, str]:
         self.reload_if_changed()
         return dict(self._catalog)
+
+    def specific_categories(self) -> dict[str, str]:
+        self.reload_if_changed()
+        return {key: self._catalog[key] for key in self._specific}
 
     def prompt_catalog(self, max_items: int = 18) -> str:
         """Compact category hint for Replyer's optional inline [表情:分类] output."""
@@ -196,6 +221,14 @@ class MemeLibrary:
         pool = self._files.get(canon)
         if not pool:
             return None
+        if canon in self._specific:
+            if not force or raw_category.strip() != canon:
+                return None
+            if self._specific[canon]:
+                from kaju_core import people
+                owner = people.owner()
+                if not owner or chat_id != f"p{owner}":
+                    return None
         now = time.time() if now is None else float(now)
         if not force:
             if now - self._last_sent.get(chat_id, 0.0) < self.cooldown_seconds:

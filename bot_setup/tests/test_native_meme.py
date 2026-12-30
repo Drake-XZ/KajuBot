@@ -1,8 +1,10 @@
 """Offline checks for native sticker selection, the outgoing chain and the diary."""
 
+import json
 import sys
 import tempfile
 import unittest
+from datetime import timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -11,8 +13,9 @@ sys.path[:0] = [str(HERE / "stubs"), str(HERE.parent / "plugins"), str(HERE.pare
 
 from astrbot.api.event import AstrMessageEvent, MessageChain  # noqa: E402
 from astrbot.api.message_components import Image  # noqa: E402
-from astrbot.api.provider import LLMResponse  # noqa: E402
+from astrbot.api.provider import LLMResponse, ProviderRequest  # noqa: E402
 from kaju_core.life.diary import Diary  # noqa: E402
+from kaju_core.voice import emoji  # noqa: E402
 from kaju_core.voice.meme import MemeLibrary  # noqa: E402
 from kaju_life.main import KajuLife  # noqa: E402
 from kaju_style.main import KajuStyle  # noqa: E402
@@ -33,6 +36,58 @@ class NativeMemeTests(unittest.IsolatedAsyncioTestCase):
         self.style.log = Mock()
         self.style._rec = Mock()
         self.lib = self.style._native_memes = MemeLibrary(root, default_prob=1)
+
+    async def test_specific_stickers_are_explicit_and_can_be_owner_private(self):
+        pack = self.lib.root / "packs" / "demo"
+        specific = pack / "specific"
+        specific.mkdir()
+        for name in ("K001", "K002", "K003", "happy"):
+            (specific / f"{name}.png").touch()
+        manifest = {"specific": {
+            "K001": {"description": "private", "owner_private": True},
+            "K002": {"description": "joke"},
+            "happy": {"description": "collision"},
+        }}
+        (pack / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertEqual(self.lib.specific_categories(), {"K001": "private", "K002": "joke"})
+        self.assertNotIn("K003", self.lib.categories())
+        self.assertNotEqual(self.lib.pick_image("happy", "groom", force=True).parent, specific)
+        self.assertIsNone(self.lib.pick_image("K002", "gother"))
+        self.assertEqual(self.lib.pick_image("K002", "gother", force=True), specific / "K002.png")
+        for owner, sender, group, allowed in (
+            ("me", "me", "room", False), ("me", "other", "", False),
+            ("", "me", "", False), ("me", "me", "", True),
+        ):
+            event = AstrMessageEvent(sender=sender, group=group)
+            with patch("kaju_core.people.owner", return_value=owner):
+                text = await self.style._pick_emoji(event, "ok [表情:K001]", {}, [])
+            self.assertEqual(text, "ok")
+            expected = str(specific / "K001.png") if allowed else None
+            self.assertEqual(event.get_extra("_ks_meme_file"), expected)
+            self.assertEqual(event.get_extra("found_emotions"), [])
+
+    def test_disabled_pack_cannot_be_reactivated_by_stale_default_rule(self):
+        root = self.lib.root
+        self.assertIn("happy", self.lib.categories())
+        rules = {"rules": [{"scope": "default", "pack_ids": ["demo"]}]}
+        (root / "selection_rules.json").write_text(json.dumps(rules), encoding="utf-8")
+        registry = {"installed_packs": [{"id": "demo", "enabled": False}]}
+        (root / "registry.json").write_text(json.dumps(registry), encoding="utf-8")
+        self.assertEqual(self.lib.categories(), {})
+        self.assertIsNone(self.lib.pick_image("happy", "groom", force=True))
+
+    async def test_specific_ids_extend_only_the_native_replyer_catalog(self):
+        self.style._tz = timezone(timedelta(hours=8))
+        self.style._rewrite_on = Mock(return_value=True)
+        block = f"{emoji.START}\n[可用分类：分类键 - 用途]\nhappy - 开心\n{emoji.END}"
+        for mode in ("separate", "replyer"):
+            self.style.config["rewrite"]["emoji"] = mode
+            req = ProviderRequest(system_prompt=block, prompt="你好")
+            with patch.object(self.lib, "specific_categories", return_value={"K001": "熟人玩笑"}):
+                await self.style.brain_request(AstrMessageEvent(), req)
+            self.assertNotIn(emoji.START, req.system_prompt)
+            self.assertIn("happy - 开心", req.system_prompt)
+            self.assertEqual("K001 - 熟人玩笑" in req.system_prompt, mode == "replyer")
 
     async def test_auto_is_per_chat_and_uses_existing_selection_limits(self):
         async def pick(group):

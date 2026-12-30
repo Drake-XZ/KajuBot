@@ -320,7 +320,12 @@ class StyleMind:
             if separate:  # 表情包单独挑（separate/replyer）：那一大段说明不给大脑，只告诉大脑可用分类与 JSON 点名
                 sp, block = emoji.cut_block(sp)
                 event.set_extra("_ks_meme_block", block or None)
-                meme_cats = emoji.categories(block) or self._meme_lib().categories() or None
+                meme_cats = emoji.categories(block)
+                if not meme_cats:
+                    meme_cats = self._meme_lib().categories() or None
+                elif rcfg.get("emoji") == "replyer":
+                    # 旧插件只认识普通分类，按图指定由原生选图器单独处理。
+                    meme_cats.update(self._meme_lib().specific_categories())
             event.set_extra("_ks_how", brain.how_came(sp))  # 被叫 / 插话 / 接着聊：回复器也要知道（11-18 晚）
             self._fix_ctx_clock(req)  # 群聊上下文的时间是本机时钟，改成北京时间（11-18 晚，本机快 3 小时）
             sp = brain.adapt_group_notes(sp)  # 插话 / 接着聊的长说明换成一行“这一轮怎么来的”（11-18）

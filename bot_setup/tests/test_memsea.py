@@ -207,6 +207,33 @@ rc = memsea.main(["build", "--data-dir", str(root), "--html", str(root.parent / 
 expect("cli exit code", rc, 0)
 expect("cli result json", json.loads(bad.read_text(encoding="utf-8"))["ok"], True)
 
+# 同时存在两代数据库时，不混入旧库、其它平台、无效或越界记录。
+sys.path.insert(0, str(HERE.parent))
+from kaju_core.mem.schema import DDL_STATEMENTS  # noqa: E402
+
+con = sqlite3.connect(root / "kaju_mem.db")
+for ddl in DDL_STATEMENTS:
+    if ddl.strip().startswith(("CREATE TABLE IF NOT EXISTS memories (", "CREATE TABLE IF NOT EXISTS tombstones (")):
+        con.execute(ddl)
+for key in ("new", "heart", "subjective", "fact", "deleted", "old", "hidden", "wrong", "other", "expired", "removed"):
+    kind = {"heart": "inner_voice", "subjective": "person_fact", "fact": "person_fact"}.get(key, "summary")
+    con.execute("""INSERT INTO memories
+        (id, kind, content, chat_id, privacy_scope, created_at, updated_at, is_subjective, owner_qq)
+        VALUES (?, ?, ?, 'p111', 'private_owner', 100, 100, ?, '111')""", (key, kind, key, key == "subjective"))
+con.execute("UPDATE memories SET status='deleted' WHERE id='deleted'")
+con.execute("UPDATE memories SET superseded_by='new' WHERE id='old'")
+con.execute("UPDATE memories SET privacy_scope='quarantined' WHERE id='hidden'")
+con.execute("UPDATE memories SET privacy_scope='group' WHERE id='wrong'")
+con.execute("UPDATE memories SET platform='webchat' WHERE id='other'")
+con.execute("UPDATE memories SET meta_json=? WHERE id='expired'", (json.dumps({"expires_at": 101}),))
+con.execute("INSERT INTO tombstones(target_type,target_id,reason,deleted_at) VALUES ('memory','removed','test',100)")
+con.commit()
+con.close()
+current = memsea.build_scene(root)
+expect("unified active QQ memories only",
+       {p["text"]: p["k"] for p in current["points"] if p["k"] in ("memory", "fact", "heart")},
+       {"new": "memory", "heart": "heart", "subjective": "heart", "fact": "fact"})
+
 # ---------------------------------------------------------------- 关于自己 + 知识本（2026-11-07 加）
 extra = root.parent / "extra"
 epd = extra / "plugin_data"

@@ -2,9 +2,7 @@
 
 每颗星都是一条真的记忆：
     兄长大人 / 佳树 / 群友说过的每一句话   kaju_life 的聊天记录 log\\日期.jsonl
-    长期记忆（聊天总结、人物事实）          memorix 的 metadata.db（只读打开，不会改它）
-    她心里想的（当时的感受和想法）          memorix 里 kaju_heart 写的、以【佳树心里】开头的那些
-    星团的名字                              memorix 的记忆片段（episodes 表，模型起的标题）
+    长期记忆、心里话和星团标题              只读 kaju_mem.db 的有效 QQ 记忆
     日记 / 周记 / 月记                      kaju_life 的 index.json
     此刻记着的事                            memory_weight 的 working_notes.json（工作记忆）
     关于自己（她是谁的细节，2026-11-07 起）  kaju_life 的 self_facts.json
@@ -203,6 +201,63 @@ def load_messages(pd: Path, tz, start_hour: int, names: Names) -> list[dict]:
     return out
 
 
+def load_kaju_mem(db: Path, now: float) -> dict:
+    """本机星海按会话读取有效记录。新库异常时停止生成，避免用旧库恢复已撤回的内容。"""
+    res = {"paragraphs": [], "episodes": [], "ep_of": {}, "entities": [], "registry": {}, "groups": set()}
+    res["keepsakes"] = []
+    con = open_ro(db)
+    try:
+        rows = con.execute("""
+            SELECT id, kind, content, summary, chat_id, owner_qq, is_subjective,
+                   meta_json, event_ts, created_at, importance, retention, uses
+            FROM memories AS m
+            WHERE platform = 'qq' AND status = 'active' AND superseded_by = ''
+              AND ((chat_id LIKE 'g%' AND privacy_scope = 'group')
+                OR (chat_id LIKE 'p%' AND privacy_scope IN ('private_owner', 'private_other')))
+              AND NOT EXISTS (SELECT 1 FROM tombstones
+                              WHERE target_type = 'memory' AND target_id = m.id)
+            ORDER BY created_at, id
+        """)
+        for r in rows:
+            chat = r["chat_id"]
+            if not CHAT_RE.fullmatch(chat):
+                continue
+            try:
+                meta = json.loads(r["meta_json"] or "{}")
+            except ValueError:
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            expiry = to_float(meta.get("expires_at"))
+            if expiry and expiry <= now:
+                continue
+            t = r["event_ts"] or r["created_at"]
+            text = r["content"].strip()
+            subjective = r["is_subjective"] or r["kind"] == "inner_voice" or text.startswith(INNER_MARK)
+            if r["kind"] == "keepsake" and not subjective and r["summary"]:
+                res["keepsakes"].append({
+                    "chat": chat, "qq": r["owner_qq"], "quote": r["summary"], "memory": text,
+                    "created": t, "g": r["importance"], "uses": r["uses"], "said": meta.get("said"),
+                    "last_used": meta.get("last_used"),
+                })
+            if r["kind"] == "episode" and not subjective:
+                res["episodes"].append({
+                    "episode_id": r["id"], "chat": chat, "title": r["summary"], "summary": text,
+                    "event_time_start": t, "event_time_end": to_float(meta.get("event_time_end")) or t,
+                    "keywords_json": meta.get("keywords"), "participants_json": meta.get("participants"),
+                })
+                continue
+            res["paragraphs"].append({
+                "hash": r["id"], "chat": chat, "content": text, "event_time": t,
+                "created_at": r["created_at"], "subjective": subjective,
+                "fact": r["kind"] == "person_fact" and not subjective, "uid": r["owner_qq"],
+                "weight": {"g": max(0, min(3, r["importance"])), "ret": r["retention"], "uses": r["uses"]},
+            })
+    finally:
+        con.close()
+    return res
+
+
 def load_memorix(pd: Path, warn: list[str], now: float) -> dict:
     res = {"paragraphs": [], "episodes": [], "ep_of": {}, "entities": [], "registry": {}, "groups": set()}
     db = pd / "astrbot_plugin_memorix" / "scopes" / MEMORIX_SCOPE / "metadata" / "metadata.db"
@@ -358,10 +413,12 @@ def _bigrams(s: str) -> set[str]:
     return {s[i:i + 2] for i in range(len(s) - 1)}
 
 
-def apply_weights(points: list[dict], msg_pid: list[int], pd: Path, cfg: Path, now: float, warn: list[str]) -> int:
+def apply_weights(points: list[dict], msg_pid: list[int], pd: Path, cfg: Path, now: float, warn: list[str],
+                  state: dict | None = None) -> int:
     """把记忆轻重插件的打分写到星上：g（分量 0~3）、ret（还记得多清楚）、uses（用上几次）、keep（铭记的内容）。
     返回打上分量的星数；插件没装 / 还没打过分就是 0，星图照旧。"""
-    state = read_json(pd / "astrbot_plugin_memory_weight" / "state.json", None)
+    if state is None:
+        state = read_json(pd / "astrbot_plugin_memory_weight" / "state.json", None)
     if not isinstance(state, dict):
         return 0
     hl_cfg = read_json(cfg / "astrbot_plugin_memory_weight_config.json", {}).get("half_life_days") or {}
@@ -401,7 +458,7 @@ def apply_weights(points: list[dict], msg_pid: list[int], pd: Path, cfg: Path, n
             if s > score:
                 best, score = p, s
         if best is None or score < 0.5:
-            warn.append(f"铭记的话没在聊天记录里找到原句：「{quote[:20]}」")
+            warn.append("铭记的话没在聊天记录里找到原句")
             continue
         g = int(ks.get("g") or 2)
         if best.get("g") is None or g >= best["g"]:
@@ -439,7 +496,10 @@ def build_scene(data_dir: Path = DATA, now: float | None = None) -> dict:
         owner = str(read_json(kaju / "self" / "people" / "people.json", {}).get("owner") or "").strip()
     owner = owner or str(read_json(cfg / "astrbot_plugin_address_book_config.json", {}).get("owner_qq") or DEFAULT_OWNER).strip()
 
-    mx = load_memorix(pd, warn, now)
+    # 独立数据副本只使用副本内的库，兼容迁移前的离线归档。
+    db = env.kaju_data() / "self" / "kaju_mem" / "kaju_mem.db" if data_dir == DATA else data_dir / "kaju_mem.db"
+    unified = data_dir == DATA or db.is_file()
+    mx = load_kaju_mem(db, now) if unified else load_memorix(pd, warn, now)
     names = Names(owner, pd, mx["registry"])
     msgs = load_messages(pd, tz, start_hour, names)
     notes = load_notes(pd)
@@ -469,24 +529,26 @@ def build_scene(data_dir: Path = DATA, now: float | None = None) -> dict:
     episodes = {}
     for e in mx["episodes"]:
         src = str(e.get("source") or "")
-        if not src.startswith("chat_summary:"):
+        if not e.get("chat") and not src.startswith("chat_summary:"):
             continue
-        chat = chat_of(src.split(":", 1)[1])
+        chat = e.get("chat") or chat_of(src.split(":", 1)[1])
         t0, t1 = to_float(e.get("event_time_start")), to_float(e.get("event_time_end"))
         if t0 is None or t1 is None:
             continue
         try:
-            kws = [str(k) for k in json.loads(e.get("keywords_json") or "[]")]
-        except ValueError:
+            raw = e.get("keywords_json") or []
+            kws = [str(k) for k in (json.loads(raw) if isinstance(raw, str) else raw)]
+        except (ValueError, TypeError):
             kws = []
         try:
-            who = [str(k) for k in json.loads(e.get("participants_json") or "[]")]
-        except ValueError:
+            raw = e.get("participants_json") or []
+            who = [str(k) for k in (json.loads(raw) if isinstance(raw, str) else raw)]
+        except (ValueError, TypeError):
             who = []
         episodes[e["episode_id"]] = {"chat": chat, "t0": t0, "t1": t1, "title": str(e.get("title") or "").strip(),
                                      "summary": str(e.get("summary") or "").strip(), "keywords": kws, "who": who}
     for eid, e in sorted(episodes.items(), key=lambda kv: kv[1]["t0"]):
-        e["ci"] = cluster("e:" + eid[:16], label=e["title"] or "一段对话", kind="episode", chat=e["chat"],
+        e["ci"] = cluster("e:" + eid, label=e["title"] or "一段对话", kind="episode", chat=e["chat"],
                           summary=e["summary"], keywords=e["keywords"][:8], people=e["who"][:10])
         clusters[e["ci"]]["_t"] = (e["t0"], e["t1"])  # 只在组装时用，最后删掉
 
@@ -558,28 +620,36 @@ def build_scene(data_dir: Path = DATA, now: float | None = None) -> dict:
         if not text:
             continue
         t = to_float(p.get("event_time")) or to_float(p.get("created_at")) or now
-        if src.startswith("person_fact:"):
+        if p.get("fact") or src.startswith("person_fact:"):
             parts = src.split(":")
-            uid = parts[-1] if len(parts) >= 4 else ""
-            chat = chat_of(parts[1]) if len(parts) >= 2 else ""
+            uid = p.get("uid") or (parts[-1] if len(parts) >= 4 else "")
+            chat = p.get("chat") or (chat_of(parts[1]) if len(parts) >= 2 else "")
             who = names.person(uid) if uid else "某人"
-            ci = cluster(f"about:{uid}", label=f"关于{who}", kind="core", chat=None, summary="", keywords=[], people=[who])
+            ci = cluster(f"about:{chat}:{uid}", label=f"关于{who}", kind="core", chat=None, summary="", keywords=[], people=[who])
             pid = add_point("fact", ci, t, text, who=who, chat=chat, uid=uid, hash=p["hash"])
             fact_src.append((pid, chat, uid, to_float(p.get("event_time"))))
             continue
-        chat = chat_of(src.split(":", 1)[1]) if src.startswith("chat_summary:") else ""
+        chat = p.get("chat") or (chat_of(src.split(":", 1)[1]) if src.startswith("chat_summary:") else "")
         eid = mx["ep_of"].get(p["hash"])
         ci = episodes[eid]["ci"] if eid in episodes else nearest(chat, t)
         if ci is None:
-            ci = cluster("other-memory", label="其它记忆", kind="core", chat=None, summary="", keywords=[], people=[])
-        if text.startswith(INNER_MARK):  # 她自己记下的感受和想法
-            add_point("heart", ci, to_float(p.get("created_at")) or t, text[len(INNER_MARK):], who="她心里",
+            ci = cluster("other-memory:" + chat, label="其它记忆", kind="core", chat=chat, summary="", keywords=[], people=[])
+        if p.get("subjective") or text.startswith(INNER_MARK):
+            add_point("heart", ci, t, text.removeprefix(INNER_MARK), who="她心里",
                       chat=chat, hash=p["hash"])
             continue
-        add_point("memory", ci, to_float(p.get("created_at")) or t, text, who="长期记忆", chat=chat, hash=p["hash"])
+        add_point("memory", ci, t, text, who="长期记忆", chat=chat, hash=p["hash"])
 
     # 分量（记忆轻重插件打的分）：长期记忆按段落、铭记在心的话落到那句原话上
-    weighed = apply_weights(points, msg_pid, pd, cfg, now, warn)
+    if unified:
+        weights = {p["hash"]: p["weight"] for p in mx["paragraphs"]}
+        weighed = apply_weights(points, msg_pid, pd, cfg, now, warn, {"keepsakes": mx["keepsakes"]})
+        for point in points:
+            if point.get("hash") in weights:
+                point.update(weights[point["hash"]])
+                weighed += 1
+    else:
+        weighed = apply_weights(points, msg_pid, pd, cfg, now, warn)
 
     # 日记、此刻记着
     for d in diaries:
