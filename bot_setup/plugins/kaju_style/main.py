@@ -12,7 +12,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
 import kaju_core
-kaju_core.fresh("infra", "voice")  # 热重载这个插件时，重新部署过的 kaju_core.voice 也跟着换新
+kaju_core.fresh("voice")  # 热重载这个插件时，重新部署过的 kaju_core.voice 也跟着换新
 from kaju_core.voice.mind import *  # noqa: E402,F401,F403 — 老名字（常量、函数）：测试和别处还从这里拿
 from kaju_core.voice.mind import PLUGIN_NAME, StyleMind  # noqa: E402
 from kaju_astr import AstrBody, plugin_log  # noqa: E402
@@ -80,6 +80,7 @@ class KajuStyle(StyleMind, Star):
     @filter.on_llm_request(priority=-81)
     async def rewrite_snapshot(self, event: AstrMessageEvent, req: ProviderRequest):
         """记下这一轮的上下文（称呼：话）和回复器看的前文，回复回来时用。"""
+        event.set_extra("_ks_wait_for_sent", True)
         return await StyleMind.rewrite_snapshot(self, event, req)
 
     @filter.on_llm_response(priority=5)
@@ -110,12 +111,29 @@ class KajuStyle(StyleMind, Star):
         StyleMind.put_at(self, event, lambda qq, name: Comp.At(qq=qq, name=name), Comp.Plain)
         meme_file = event.get_extra("_ks_meme_file")
         if meme_file:
-            result = event.get_result()
-            if result and getattr(result, "chain", None) is not None:
-                from_fs = getattr(Comp.Image, "fromFileSystem", None)
-                if callable(from_fs):
-                    result.chain.append(from_fs(str(meme_file)))
+            try:
+                chain = getattr(event.get_result(), "chain", None)
+                if chain is None or event.is_stopped() or event.get_extra("_chime_undone"):
+                    return
+                image = Comp.Image.fromFileSystem(str(meme_file))
+                if image is not None:
+                    chain.append(image)
+                    event.set_extra("_ks_attached_meme", image)
                     event.set_extra("_ks_meme_file", None)
+            except Exception as exc:  # Keep the text reply when the adapter cannot attach an image.
+                self.log.warning(f"kaju_style: 挂载表情包失败 {type(exc).__name__}")
+            finally:
+                if event.get_extra("_ks_meme_file"):
+                    self._finish_meme(event)
+
+    @filter.after_message_sent(priority=1000)
+    async def confirm_sent(self, event: AstrMessageEvent):
+        image = event.get_extra("_ks_attached_meme")
+        delivered = event.get_extra("kaju_delivered_parts")
+        sent = not (event.is_stopped() or event.get_extra("_chime_undone") or delivered == [])
+        attached = image is not None and (delivered is None or any(part is image for part in delivered))
+        self._finish_meme(event, sent=sent and attached)
+        self._confirm_reply(event, event.get_extra("kaju_sent_text") if sent else "")
 
     @filter.on_agent_done()
     async def restyle_history(self, event: AstrMessageEvent, run_context, response: LLMResponse):

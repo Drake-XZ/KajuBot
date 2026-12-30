@@ -9,7 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -18,9 +18,9 @@ DATA = tempfile.mkdtemp()
 os.environ["STUB_DATA"] = DATA
 
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
-from astrbot.api.provider import LLMResponse  # noqa: E402
+from astrbot.api.provider import LLMResponse, ProviderRequest  # noqa: E402
 from astrbot.api.star import Context  # noqa: E402
-from kaju_core.voice import records, replyer  # noqa: E402
+from kaju_core.voice import records, replyer, routine  # noqa: E402
 from kaju_style.main import KajuStyle  # noqa: E402
 
 FOLDER = os.path.join(DATA, "astrbot_plugin_kaju_style", "rewrites")
@@ -102,6 +102,45 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("card_model", r["config"])
         self.assertNotIn("writer", r)
         self.assertNotIn("_token", r)
+
+    async def test_evidence_reaches_wrapped_guard_without_entering_guard_log(self):
+        for mode, repair in (("always", False), ("conditional", False), ("conditional", True)):
+            with self.subTest(mode=mode, repair=repair):
+                style = KajuStyle(Context(), {"rewrite": {"enable": True, "guard_mode": mode, "retry": 0}})
+                style._write = AsyncMock(return_value="他煮的汤")
+                style._repair = AsyncMock(return_value="她煮的汤")
+                results = ['{"bad":true,"what":"指代错误"}'] if repair else []
+                style._ask_checker = AsyncMock(side_effect=[*results, '{"bad":false}'])
+                event = AstrMessageEvent(text="谁煮的汤", sender=f"{mode}-{repair}")
+                event.set_extra("_ks_brain", True)
+                event.set_extra("_ks_rw_ctx", ["谁煮的汤"])
+                event.set_extra("kaju_memory_check", "synthetic-evidence")
+                resp = LLMResponse(PLAN)
+                await style.rewrite_reply(event, resp)
+                self.assertEqual(resp.completion_text, "她煮的汤" if repair else "他煮的汤")
+                self.assertEqual(style._ask_checker.await_count, 2 if repair else 1)
+                for call in style._ask_checker.await_args_list:
+                    self.assertIn("synthetic-evidence", call.args[0])
+                entries = rows()[-1]["guard"]
+                self.assertEqual([entry["bad"] for entry in entries], [True, False] if repair else [False])
+                self.assertNotIn("synthetic-evidence", str(entries))
+
+    async def test_reload_uses_delivered_text_only_and_preserves_diagnostic_output(self):
+        style = self.make(writer="汤还热着\n等一下哦")
+        for sent in ("", "汤还热着"):
+            event = AstrMessageEvent(text="我回来了")
+            await style.rewrite_snapshot(event, ProviderRequest("SYS"))
+            event.set_extra("_ks_rw_ctx", ["我回来了"])
+            resp = LLMResponse("欢迎回来")
+            await style.rewrite_reply(event, resp)
+            await style.after_reply(event, resp)
+            event.set_extra("kaju_sent_text", sent)
+            event.set_extra("kaju_delivered_parts", [sent] if sent else [])
+            await style.confirm_sent(event)
+            await style.confirm_sent(event)
+        self.assertEqual([r["sent"] for r in rows()], ["", "汤还热着"])
+        self.assertEqual([r["final"] for r in rows()], ["汤还热着\n等一下哦"] * 2)
+        self.assertEqual(routine.load_sent(FOLDER), {event.unified_msg_origin: ["汤还热着"]})
 
     async def test_draft_input_recorded(self):
         """草稿是照什么写的（11-13）：主模型的完整输入存进 draft_inputs，rewrites 那行只记字数和加了哪些提醒。"""

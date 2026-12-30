@@ -415,9 +415,10 @@ class FollowThrough(Star):
                 path = os.path.join(paths.self_dir("follow_through"), "jobs.json")
             except Exception:  # noqa: BLE001
                 path = None
-        ledger = FollowThroughLedger(path=path)
+        ledger = FollowThroughLedger.for_process(path)
         if ledger.reconciled:
             logger.warning(f"follow_through: 启动对账遗留执行中任务 {len(ledger.reconciled)} 条: {ledger.reconciled}")
+            ledger.reconciled.clear()
         return ledger
 
     # ---------- hooks ----------

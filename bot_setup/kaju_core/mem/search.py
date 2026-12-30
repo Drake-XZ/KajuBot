@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import time
-import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
+from ..infra.keys import normalize_key, normalize_platform as normalize_platform, qualified_chat
 from . import facts
 from .repos import UnifiedMemoryStore
 from .schema import tokenize_fts, unpack_f16
@@ -21,17 +22,8 @@ except ImportError:  # pragma: no cover
 ACTIVE_RETRIEVAL_STATUSES = ("active", "faded")
 
 
-def normalize_key(text: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
-
-
-def normalize_platform(raw: str | None) -> str:
-    p = str(raw or "qq").strip().lower()
-    return "qq" if p in ("", "aiocqhttp", "onebot") else p
-
-
-def qualified_chat(platform: str, chat: str) -> str:
-    return chat if platform == "qq" or chat.startswith(platform + ":") else f"{platform}:{chat}"
+def _display_name(speaker: str | None) -> str | None:
+    return speaker and "".join(c for c in speaker if c.isprintable() and c not in "<>[]")[:40]
 
 
 @dataclass(frozen=True)
@@ -101,14 +93,14 @@ def _cosine_batch(query_vec: list[float], rows: list[tuple[str, bytes, int]]) ->
         q = q / qn
         qdim = int(q.shape[0])
         ids: list[str] = []
-        mats = []
+        blobs = []
         for oid, blob, dim in rows:
             if dim == qdim and len(blob) >= dim * 2:
                 ids.append(oid)
-                mats.append(np.frombuffer(blob, dtype="<f2", count=dim).astype(np.float32))
-        if not mats:
+                blobs.append(blob[:dim * 2])
+        if not blobs:
             return {}
-        mat = np.vstack(mats)
+        mat = np.frombuffer(b"".join(blobs), dtype="<f2").reshape(len(ids), qdim).astype(np.float32)
         dots = mat @ q
         return {oid: float(score) for oid, score in zip(ids, dots)}
     qnorm = math.hypot(*query_vec)
@@ -122,6 +114,14 @@ def _cosine_batch(query_vec: list[float], rows: list[tuple[str, bytes, int]]) ->
         vec = unpack_f16(blob, dim)
         out[oid] = sum(a * b for a, b in zip(q, vec))
     return out
+
+
+def _vector_scores(query_vec, cursor) -> dict[str, float]:
+    """Bound the number of float16 blobs and decoded float32 vectors resident at once."""
+    scores = {}
+    while rows := cursor.fetchmany(400):
+        scores.update(_cosine_batch(query_vec, [(r["owner_id"], r["vec"], r["dim"]) for r in rows]))
+    return scores
 
 
 class HybridRetriever:
@@ -181,24 +181,53 @@ class HybridRetriever:
         if not include_subjective:
             where_sql += " AND is_subjective = 0"
 
+        # Resolve the privacy boundary and attribution before ranking. Only a field
+        # question needs all person facts. Load full text and metadata for contenders below.
+        eligible = {}
+        attributes = {}
         with self.store.db.readonly() as conn:
-            eligible_rows = conn.execute(
+            rows = conn.execute(
                 f"""
-                SELECT id, kind, content, summary, chat_id, owner_qq, privacy_scope,
+                SELECT id, kind, owner_qq, status,
                        CASE WHEN owner_qq <> '' AND json_valid(evidence_json)
                             AND json_extract(evidence_json, '$[0].sender_id') = owner_qq
                             THEN json_extract(evidence_json, '$[0].sender_name') END AS speaker,
-                       source_ref, is_subjective, importance, retention, uses, last_used, emotion, status,
-                       json_extract(meta_json,'$.last_seen') AS last_seen,
-                       json_extract(meta_json,'$.kind') AS duration,
-                       event_ts, created_at
+                       CASE WHEN kind='person_fact' THEN source_ref END AS origin,
+                       CASE WHEN kind='person_fact' AND (? OR status='superseded') THEN content END AS claim
                 FROM memories
                 WHERE {where_sql}
                 """,
-                params,
-            ).fetchall()
+                (bool(field), *params),
+            )
+            for row in rows:
+                speaker = row["speaker"]
+                if not speaker and (row["origin"] or "").startswith("batch_extract:"):
+                    continue
+                attr = facts.attribute(row["claim"], speaker or "")[0] if row["claim"] is not None else None
+                if row["status"] == "superseded" and attr != field:
+                    continue
+                eligible[row["id"]] = speaker
+                if field:
+                    attributes[row["id"]] = (attr, row["owner_qq"], row["kind"])
 
-        if not eligible_rows:
+        direct = set()
+        if field:
+            named = {attributes[oid][1] for oid, raw in eligible.items()
+                     if (name := _display_name(raw)) and subject.endswith(name)}
+            if not named and sender and subject.endswith("我"):
+                named = {sender}
+            private_self = ctx.is_private and (not subject or subject.endswith("我")) and not sender
+            direct = {oid for oid, (attr, owner, _) in attributes.items() if attr == field and _display_name(eligible[oid])
+                      and (private_self or (len(named) == 1 and owner in named))}
+            if direct:
+                eligible = {oid: eligible[oid] for oid in direct}
+            elif named:
+                eligible = {oid: eligible[oid] for oid, (_, owner, kind) in attributes.items()
+                            if len(named) == 1 and kind == "keepsake" and owner in named}
+            elif subject:
+                eligible = {oid: name for oid, name in eligible.items() if attributes[oid][0] != field}
+
+        if not eligible:
             return {
                 "hits": [],
                 "degraded_rerank": False,
@@ -206,38 +235,7 @@ class HybridRetriever:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
             }
 
-        eligible = {}
-        for row in eligible_rows:
-            item = dict(row)
-            speaker = item["speaker"]
-            if item["kind"] == "person_fact" and item["source_ref"].startswith("batch_extract:") and not speaker:
-                continue
-            if item["kind"] == "person_fact":
-                item["field"] = facts.attribute(item["content"], speaker or "")[0]
-                if item["status"] == "superseded" and item["field"] != field:
-                    continue
-            if speaker:
-                speaker = "".join(c for c in speaker if c.isprintable() and c not in "<>[]")[:40]
-                item["speaker"] = speaker
-                if speaker and not item["content"].startswith(speaker):
-                    item["content"] = f"{speaker}：{item['content']}"
-            eligible[row["id"]] = item
-        direct = set()
-        if field:
-            named = {m["owner_qq"] for m in eligible.values() if m["speaker"] and subject.endswith(m["speaker"])}
-            if not named and sender and subject.endswith("我"):
-                named = {sender}
-            private_self = ctx.is_private and (not subject or subject.endswith("我")) and not sender
-            direct = {oid for oid, m in eligible.items() if m.get("field") == field and m.get("speaker")
-                      and (private_self or (len(named) == 1 and m["owner_qq"] in named))}
-            if direct:
-                eligible = {oid: eligible[oid] for oid in direct}
-            elif named:
-                eligible = {oid: m for oid, m in eligible.items()
-                            if len(named) == 1 and m["kind"] == "keepsake" and m["owner_qq"] in named}
-            elif subject:
-                eligible = {oid: m for oid, m in eligible.items() if m.get("field") != field}
-        eligible_ids = list(eligible.keys())
+        eligible_ids = json.dumps(list(eligible))
 
         # 1. Lexical recall via FTS5 strictly intersected with SQL-filtered eligible_ids
         fts_ranks: dict[str, int] = {}
@@ -254,7 +252,7 @@ class HybridRetriever:
                         ORDER BY rank_score ASC
                         LIMIT ?
                         """,
-                        (fts_q, json.dumps(eligible_ids), recall_limit),
+                        (fts_q, eligible_ids, recall_limit),
                     ).fetchall()
                 except Exception:  # noqa: BLE001
                     fts_rows = []
@@ -278,27 +276,20 @@ class HybridRetriever:
                 qvec = None
         if qvec:
             with self.store.db.readonly() as conn:
-                vec_rows = []
-                # Chunk SQL IN clause safely under SQLite variable limit
-                for off in range(0, len(eligible_ids), 400):
-                    chunk = eligible_ids[off : off + 400]
-                    ph = ",".join("?" for _ in chunk)
-                    vec_rows.extend(
-                        conn.execute(
-                            f"SELECT owner_id, vec, dim FROM vectors WHERE owner_type = 'memory' AND owner_id IN ({ph})",
-                            chunk,
-                        ).fetchall()
-                    )
-            vec_scores = _cosine_batch(qvec, [(str(r["owner_id"]), r["vec"], int(r["dim"])) for r in vec_rows])
+                vec_scores = _vector_scores(qvec, conn.execute(
+                    """SELECT owner_id, vec, dim FROM vectors WHERE owner_type='memory'
+                       AND owner_id IN (SELECT value FROM json_each(?))""", (eligible_ids,)
+                ))
             for rank_i, (oid, _sc) in enumerate(
-                sorted(vec_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:recall_limit], start=1
+                heapq.nsmallest(recall_limit, vec_scores.items(), key=lambda kv: (-kv[1], kv[0])), start=1
             ):
                 vec_ranks[oid] = rank_i
 
         # The speaker's name isn't necessarily present in the indexed claim.
-        for oid, item in eligible.items():
-            name = item["speaker"]
-            if oid in direct or (name and len(name) >= 2 and name.casefold() in query.casefold()):
+        folded = query.casefold()
+        for oid, raw in eligible.items():
+            name = _display_name(raw)
+            if oid in direct or (name and len(name) >= 2 and name.casefold() in folded):
                 fts_ranks.setdefault(oid, 1)
 
         # 3. RRF Fusion + bounded importance/retention tie-breaker (zero hits if neither matched!)
@@ -311,9 +302,28 @@ class HybridRetriever:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
             }
 
+        candidates = {}
+        with self.store.db.readonly() as conn:
+            rows = conn.execute(
+                f"""SELECT id, kind, content, summary, chat_id, owner_qq, privacy_scope,
+                           source_ref, is_subjective, importance, retention, uses, last_used, emotion, status,
+                           json_extract(meta_json,'$.last_seen') AS last_seen,
+                           json_extract(meta_json,'$.kind') AS duration, event_ts, created_at
+                    FROM memories WHERE id IN (SELECT value FROM json_each(?)) AND {where_sql}""",
+                (json.dumps(list(cand_ids)), *params),
+            )
+            for r in rows:
+                item = dict(r)
+                raw = eligible[r["id"]]
+                speaker = item["speaker"] = _display_name(raw)
+                if item["kind"] == "person_fact":
+                    item["field"] = attributes[r["id"]][0] if field else facts.attribute(item["content"], raw or "")[0]
+                if speaker and not item["content"].startswith(speaker):
+                    item["content"] = f"{speaker}：{item['content']}"
+                candidates[r["id"]] = item
+
         rrf_scored: list[tuple[float, str]] = []
-        for oid in cand_ids:
-            row = eligible[oid]
+        for oid, row in candidates.items():
             rrf = 0.0
             if oid in vec_ranks:
                 rrf += 1.0 / (60.0 + vec_ranks[oid])
@@ -330,26 +340,26 @@ class HybridRetriever:
         degraded = False
         reranked = {}
         if use_rerank and self.embed is not None and len(top_cands) > 1:
-            docs = [eligible[oid]["content"] for _, oid in top_cands]
+            docs = [candidates[oid]["content"] for _, oid in top_cands]
             try:
                 ranking = await self.embed.rerank(query, docs, top_n=len(docs))
                 degraded = bool(getattr(ranking, "degraded", False))
                 if not degraded:
                     reranked = dict(ranking)
-            except OSError:
+            except Exception:  # Provider errors must not discard scoped lexical or cosine matches.
                 degraded = True
 
         ranked = []
         key = normalize_key(query)
         for i, (rrf_val, oid) in enumerate(top_cands):
             rscore = reranked.get(i)
-            item = eligible[oid]
+            item = candidates[oid]
             body = normalize_key(item["content"])
             exact = len(key) >= 2 and key in body
             if rscore is not None:
                 relevant = rscore >= 0.20
             else:
-                relevant = vec_scores.get(oid, 0) >= 0.55 or (oid in fts_ranks and not vec_scores)
+                relevant = vec_scores.get(oid, 0) >= 0.55 or (oid in fts_ranks and oid not in vec_scores)
             if not (exact or relevant or oid in direct):
                 continue
             semantic = rscore if rscore is not None else vec_scores.get(oid, 0.0)
@@ -415,7 +425,7 @@ class HybridRetriever:
         blocked_ids: set[str] | None = None,
     ) -> list[dict]:
         """Source chats are platform-qualified. Mixed legacy cards cannot be split safely."""
-        from ..learn import book
+        from ..learn.cards import mentioned
 
         chat = qualified_chat(ctx.platform, ctx.chat_id)
         scope_sql = """
@@ -445,8 +455,8 @@ class HybridRetriever:
         if not eligible:
             return []
 
-        exact = {cid for cid, card in eligible.items() if book.mentioned(card, query, partial=partial)
-                 or (docs_text and book.mentioned(card, docs_text))}
+        exact = {cid for cid, card in eligible.items() if mentioned(card, query, partial=partial)
+                 or (docs_text and mentioned(card, docs_text))}
         fts_ranks: dict[str, int] = {}
         fts_q = _fts_query(query)
         if fts_q:
@@ -478,14 +488,12 @@ class HybridRetriever:
                 qvec = None
         if qvec:
             with self.store.db.readonly() as conn:
-                vrows = conn.execute(
+                vec_scores = _vector_scores(qvec, conn.execute(
                     f"""SELECT owner_id, vec, dim FROM vectors WHERE owner_type = 'knowledge'
-                        AND owner_id IN (SELECT id FROM knowledge_cards WHERE {scope_sql})""", params
-                ).fetchall()
-            vec_scores = _cosine_batch(
-                qvec, [(r["owner_id"], r["vec"], r["dim"]) for r in vrows if r["owner_id"] in eligible]
-            )
-            for rk, (oid, sc) in enumerate(sorted(vec_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:30], start=1):
+                        AND owner_id IN (SELECT id FROM knowledge_cards WHERE {scope_sql})
+                        AND owner_id IN (SELECT value FROM json_each(?))""", (*params, json.dumps(list(eligible)))
+                ))
+            for rk, (oid, sc) in enumerate(heapq.nsmallest(30, vec_scores.items(), key=lambda kv: (-kv[1], kv[0])), start=1):
                 if sc >= 0.35:
                     vec_ranks[oid] = rk
 

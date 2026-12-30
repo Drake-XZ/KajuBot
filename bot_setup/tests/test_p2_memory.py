@@ -1,5 +1,6 @@
 """P2 unified kaju_mem.db test suite (all 6 hard invariants, retrieval, batch extractor, migration)."""
 
+import asyncio
 import json
 import sqlite3
 import sys
@@ -15,7 +16,7 @@ if str(SETUP) not in sys.path:
     sys.path.insert(0, str(SETUP))
 
 from kaju_core.infra.embed import Ranking  # noqa: E402
-from kaju_core.mem import UnifiedMemoryStore, pack_f16, unpack_f16  # noqa: E402
+from kaju_core.mem import UnifiedMemoryStore, pack_f16, search, unpack_f16  # noqa: E402
 from kaju_core.mem.extractor import BatchExtractor  # noqa: E402
 from kaju_core.mem.knowledge_ops import attribute_knowledge_usage, format_merge_queue, run_merge_pass  # noqa: E402
 from kaju_core.mem.migrate import migrate_all  # noqa: E402
@@ -233,6 +234,49 @@ class TestP2UnifiedMemory(unittest.IsolatedAsyncioTestCase):
         own_k = await ret.search_knowledge("陈千语", QueryContext("p111", is_private=True, is_owner=True))
         self.assertEqual(len(own_k), 1)
 
+    async def test_extraction_retries_only_failed_segments_and_backs_off(self):
+        def add(chat):
+            for i in range(2):
+                self.store.raw.append(chat_id=chat, scope="group", content=f"测试{i}", ts=1000.0)
+
+        add("g1")
+        add("g2")
+        add("g3")
+        valid = json.dumps({"summary": "有效摘要", "importance": 2})
+        invalid = json.dumps({"importance": "高"})
+        model = AsyncMock(side_effect=[valid, invalid, TimeoutError(), invalid, valid, invalid, valid, valid])
+        batch = BatchExtractor(self.store, SimpleNamespace(generate_slot=model))
+        with patch("kaju_core.mem.extractor.time.time", return_value=2000):
+            self.assertEqual((await batch.run_once())["processed"], 2)
+            self.assertEqual(self.store.ops.get_watermark(batch.TASK_MAIN)[1]["pending_ids"], [3, 4, 5, 6])
+            self.assertEqual((await batch.run_once())["processed"], 2)
+            self.assertEqual((await batch.run_once())["processed"], 0)
+            # Restart during cooldown. Another segment in the same chat must still make progress.
+            add("g2")
+            batch = BatchExtractor(self.store, batch.body)
+            self.assertEqual((await batch.run_once())["processed"], 2)
+            self.assertEqual((await batch.run_once())["processed"], 0)
+            self.assertEqual(model.await_count, 7)
+            self.assertEqual(self.store.ops.get_watermark(batch.TASK_MAIN)[1]["pending_ids"], [3, 4])
+        self.assertEqual((await batch.run_once())["processed"], 2)
+        self.assertEqual(self.store.ops.get_watermark(batch.TASK_MAIN), (8, {"pending_ids": []}))
+        self.assertEqual(self.store.memories.count_by_status(), {"active": 4})
+
+    async def test_malformed_nested_field_cannot_leave_a_partial_summary(self):
+        self.store.raw.append(chat_id="g1", scope="group", content="测试", ts=1000)
+        bad = json.dumps({"summary": "未确认", "importance": 2, "knowledge_items": [{"name": "甲", "facts": 5}]})
+        batch = BatchExtractor(self.store, SimpleNamespace(generate_slot=AsyncMock(return_value=bad)))
+        self.assertEqual((await batch.run_once(min_segment_messages=1))["processed"], 0)
+        self.assertEqual(self.store.memories.count_by_status(), {})
+        self.assertEqual(self.store.ops.get_watermark(batch.TASK_MAIN)[1]["pending_ids"], [1])
+
+    async def test_cancelled_extraction_does_not_advance_the_cursor(self):
+        self.store.raw.append(chat_id="g1", scope="group", content="测试", ts=1000)
+        batch = BatchExtractor(self.store, SimpleNamespace(generate_slot=AsyncMock(side_effect=asyncio.CancelledError)))
+        with self.assertRaises(asyncio.CancelledError):
+            await batch.run_once(min_segment_messages=1)
+        self.assertEqual(self.store.ops.get_watermark(batch.TASK_MAIN), (0, {}))
+
     def test_invariant6_knowledge_attribution_decay_and_reversible_merge(self):
         self.store.knowledge.upsert_card(
             card_id="c1", name="陈千语", aliases=["小傻龙"], kind="角色",
@@ -278,6 +322,37 @@ class TestP2UnifiedMemory(unittest.IsolatedAsyncioTestCase):
         res = await ret.search_memories("饼干", QueryContext("g1", is_private=False))
         self.assertTrue(res["degraded_rerank"])
         self.assertEqual(len(res["hits"]), 2)
+
+    async def test_partial_vector_index_preserves_lexical_matches_when_rerank_fails(self):
+        for mid, content in [("a", "天文台下周开放参观"), ("b", "学习Python"), ("c", "天文台以前的开放时间")]:
+            self.store.memories.upsert(mem_id=mid, kind="summary", content=content, chat_id="g1", privacy_scope="group")
+            if mid != "a":
+                self.store.index.upsert_vector("memory", mid, [0, 1], model="mock", text=content)
+        embed = SimpleNamespace(rerank=AsyncMock(side_effect=RuntimeError("offline")))
+        ret = HybridRetriever(self.store, embed)
+        for rerank in (False, True):
+            res = await ret.search_memories("天文台什么时候开放", QueryContext("g1"),
+                                            query_vec=[1, 0], use_rerank=rerank)
+            self.assertEqual([h["id"] for h in res["hits"]], ["a"])
+            self.assertEqual(res["degraded_rerank"], rerank)
+        self.assertEqual(embed.rerank.await_count, 1)
+
+    async def test_vector_blocks_rank_globally_and_exclude_other_chats_before_scoring(self):
+        with self.store.db.transaction():
+            for i in range(403):
+                mid = f"m{i:03}"
+                text = f"备忘{i}"
+                self.store.memories.upsert(mem_id=mid, kind="summary", content=text,
+                                           chat_id="g2" if i == 402 else "g1", privacy_scope="group")
+                self.store.index.upsert_vector("memory", mid, [1, 0] if i >= 400 else [0, 1], model="mock", text=text)
+        ret = HybridRetriever(self.store)
+        with patch.object(search, "_cosine_batch", wraps=search._cosine_batch) as score:
+            result = await ret.search_memories("天文台", QueryContext("g1"), query_vec=[1, 0], recall_limit=1)
+        self.assertGreater(score.call_count, 1)
+        scored = [row[0] for call in score.call_args_list for row in call.args[1]]
+        self.assertEqual(len(scored), 402)
+        self.assertNotIn("m402", scored)
+        self.assertEqual([hit["id"] for hit in result["hits"]], ["m400"])
 
     async def test_lossless_migration_on_fixture_tree(self):
         root = self.tmp / "fake_root"

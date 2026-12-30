@@ -1,4 +1,4 @@
-"""Unified ConversationOrchestrator and conservative P3b DirectReplyPolicy."""
+"""Offline P3b evaluation only. Live replies run through StyleMind."""
 
 from __future__ import annotations
 
@@ -152,41 +152,22 @@ class ConversationOrchestrator:
         path: str,
         escalated: bool,
     ) -> ReplyResult:
-        cleaned, inline_cat = meme.extract_meme_intent(raw_candidate)
-        draft = brain.reference(plan.to_legacy_dict())
-        outcome = await guard.evaluate_candidate(
-            said=turn.text,
-            draft=draft,
-            candidate=cleaned,
-            title=turn.sender_title,
-            kind="私聊" if turn.is_private else "群聊",
-            rich_ctx=turn.rich_lines,
-            fallback_ctx=turn.recent_lines,
-            tool_receipts=turn.tool_receipts,
-            recent_replies=turn.recent_own_replies,
-            plan=plan.to_legacy_dict(),
-            llm_guard_fn=self.llm_guard_fn,
-            conditional=True,
-        )
-        if outcome.blocked:
-            # Retry once with Replyer (retry cap = 1)
-            retry_raw = (await self.replyer_fn(turn, plan, False) or "").strip()
-            cleaned, inline_cat = meme.extract_meme_intent(retry_raw)
+        legacy = plan.to_legacy_dict()
+        draft = brain.reference(legacy)
+        for attempt in range(2):
+            if attempt:
+                raw_candidate = (await self.replyer_fn(turn, plan, False) or "").strip()
+            cleaned, inline_cat = meme.extract_meme_intent(raw_candidate)
             outcome = await guard.evaluate_candidate(
-                said=turn.text,
-                draft=draft,
-                candidate=cleaned,
-                title=turn.sender_title,
+                said=turn.text, draft=draft, candidate=cleaned, title=turn.sender_title,
                 kind="私聊" if turn.is_private else "群聊",
-                rich_ctx=turn.rich_lines,
-                fallback_ctx=turn.recent_lines,
-                tool_receipts=turn.tool_receipts,
-                recent_replies=turn.recent_own_replies,
-                plan=plan.to_legacy_dict(),
-                llm_guard_fn=self.llm_guard_fn,
-                conditional=True,
+                rich_ctx=turn.rich_lines, fallback_ctx=turn.recent_lines,
+                tool_receipts=turn.tool_receipts, recent_replies=turn.recent_own_replies,
+                plan=legacy, llm_guard_fn=self.llm_guard_fn, conditional=True,
             )
-            if outcome.blocked:
+            if not outcome.blocked:
+                break
+            if attempt:
                 return ReplyResult(
                     sent=False,
                     path=path,
@@ -196,9 +177,9 @@ class ConversationOrchestrator:
                 )
 
         meme_file = ""
-        chosen_cat = plan.meme_category or inline_cat
+        chosen_cat, force = meme.selection_intent(legacy, inline_cat, allow_auto=bool(cleaned))
         if chosen_cat and self.meme_lib is not None:
-            picked = self.meme_lib.pick_image(chosen_cat, turn.chat_id, force=bool(plan.meme_category))
+            picked = self.meme_lib.pick_image(chosen_cat, turn.chat_id, force=force)
             if picked is not None:
                 meme_file = str(picked)
                 chosen_cat = self.meme_lib.resolve_category(chosen_cat)

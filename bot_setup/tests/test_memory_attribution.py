@@ -86,7 +86,9 @@ class AttributionTests(unittest.IsolatedAsyncioTestCase):
         result = json.dumps({"summary": "摘要", "importance": 2})
         self.body.generate_slot.side_effect = [result, "", result, result]
         self.assertEqual((await self.batch.run_once())["processed"], 2)
-        self.assertEqual(self.store.ops.get_watermark("batch_extract"), (5, {"pending_ids": [1, 4, 5]}))
+        last_id, cursor = self.store.ops.get_watermark("batch_extract")
+        self.assertEqual((last_id, cursor["pending_ids"]), (5, [1, 4, 5]))
+        self.assertEqual(cursor["retries"]["5"]["attempts"], 1)
         self.add("a", "甲", "六")
         self.assertEqual((await self.batch.run_once())["processed"], 4)
         self.assertEqual(self.store.ops.get_watermark("batch_extract"), (6, {"pending_ids": []}))

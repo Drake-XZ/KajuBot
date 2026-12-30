@@ -52,16 +52,8 @@ def find_links(text: str, limit: int = 2) -> list[str]:
 
 def card_links(data, limit: int = 2) -> list[str]:
     """QQ 分享卡片（Json）里的抖音链接。"""
-    if isinstance(data, dict) and isinstance(data.get("data"), str):
-        try:
-            data = json.loads(data["data"])
-        except json.JSONDecodeError:
-            pass
-    try:
-        text = json.dumps(data, ensure_ascii=False)
-    except (TypeError, ValueError):
-        text = str(data)
-    return find_links(text.replace("\\/", "/"), limit)
+    from kaju_platforms.qq import card_text
+    return find_links(card_text(data), limit)
 
 
 def aweme_id(url: str) -> str:

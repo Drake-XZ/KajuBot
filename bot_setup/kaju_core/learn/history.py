@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import TypedDict
 from uuid import uuid4
 
+from .cards import build_name_index, names_of, norm
+
 
 class MergeDelta(TypedDict):
     keep: str
@@ -32,7 +34,6 @@ def after_hashes(book, delta):
 
 
 def plan_undo_merge(book, delta):
-    from .book import build_name_index, names_of, norm
     a, b = delta["keep"], delta["drop"]
     before = delta["before"]
     if (a == b or before["keep"]["id"] != a or before["drop"]["id"] != b

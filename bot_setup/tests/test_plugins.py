@@ -11,7 +11,6 @@ import importlib
 import json
 import os
 os.environ.setdefault("KAJU_OWNER_QQ", "111111111")  # 测试里的假兄长（代码兜底读这个环境变量）
-import random
 import sys
 import tempfile
 import zoneinfo
@@ -101,6 +100,7 @@ async def style_tests():
     expect("bedtime late (Shanghai clock)", st._is_late(), True)
     expect("bedtime note: no nag", "不要主动催对方早点睡" in req.system_prompt, True)
     await st.after_reply(ev, LLMResponse("早点睡哦"))
+    await st.confirm_sent(ev)
     req = ProviderRequest("SYS")
     await st.remind(AstrMessageEvent(text="好困"), req)
     expect("bedtime remembers nag", "已经叮嘱过" in req.system_prompt, True)
@@ -1215,8 +1215,10 @@ class OrderGcc:
         async with self._get_lock(umo):
             ids, recs = list(self._record_ids[umo]), list(self.raw_records[umo])
             i = ids.index(rid)
-            self._record_ids[umo].clear(); self._record_ids[umo].extend(ids[i + 1:])
-            self.raw_records[umo].clear(); self.raw_records[umo].extend(recs[i + 1:])
+            self._record_ids[umo].clear()
+            self._record_ids[umo].extend(ids[i + 1:])
+            self.raw_records[umo].clear()
+            self.raw_records[umo].extend(recs[i + 1:])
         return recs[:i]
 
 
@@ -1534,8 +1536,8 @@ async def life_tests():
                            "todo": [{"text": f"旧事{i}", "private": True} for i in range(4)]}
     d._idx["diary"][y]["todo"] = [{"text": f"新事{i}", "private": True} for i in range(4)] + \
                                  [{"text": "旧事0", "private": True}]
-    lines = [l for l in d.build_memory_note(True).splitlines() if l.startswith("- ")]
-    expect("diary todo newest first", [l.split("（")[0] for l in lines],
+    lines = [line for line in d.build_memory_note(True).splitlines() if line.startswith("- ")]
+    expect("diary todo newest first", [line.split("（")[0] for line in lines],
            ["- 新事0", "- 新事1", "- 新事2", "- 新事3", "- 旧事0"])
     expect("diary todo dup keeps newest date", lines[-1].endswith(f"{yd.month}月{yd.day}日记）"), True)
     del d._idx["diary"][y2]
@@ -1878,7 +1880,7 @@ async def chime_tests():
 
     sci = importlib.import_module("smart_chime_in.main")
     G = "222222222"
-    BRO, QUEEN, BOT = "111111111", "333333333", "555555555"
+    BRO, QUEEN = "111111111", "333333333"
 
     class Conv:
         async def get_curr_conversation_id(self, umo): return "cid"

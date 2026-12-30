@@ -5,7 +5,7 @@
 以后人格、记忆、心情、知识、说话方式也会一块块搬进来；插件（AstrBot 外壳）和各平台（QQ / B站 / 抖音）都只调这里。
 
 部署：botctl deploy kaju_core（或 deploy 不带名字）复制到 AstrBot 旁边，venv 里的 kaju_core.pth 指过去。
-插件热重载时调 fresh("senses") 就会重新读重新部署过的那部分；kaju_core 自己（本文件、paths）改了要重启 AstrBot。
+插件热重载时调 fresh("voice") 就会重新读重新部署过的那部分；共享服务和顶层文件改了要重启 AstrBot。
 """
 
 import os
@@ -29,19 +29,22 @@ def _changed(pkg) -> bool:
     return False
 
 
-def fresh(*parts: str) -> list[str]:
-    """kaju_core.<part> 重新部署过（文件比 import 时新）就把它和下面的模块从 sys.modules 拿掉，
-    接下来的 import 会重新读文件（插件热重载时用）。没改过就什么都不做（测试里打的补丁也不会丢）。
-    已经拿到旧模块的别的插件照旧用旧的，直到它们自己重载。返回拿掉了哪些。"""
+def refresh_parts(package: str, *parts: str) -> list[str]:
+    """Invalidate redeployed packages before reimport. Existing references live until their owners reload."""
     gone = []
     for part in parts:
-        name = f"{__name__}.{part}"
+        name = f"{package}.{part}"
         pkg = sys.modules.get(name)
         if pkg is None or not _changed(pkg):
             continue
         for key in [k for k in sys.modules if k == name or k.startswith(name + ".")]:
             sys.modules.pop(key, None)
             gone.append(key)
-        if hasattr(sys.modules[__name__], part):
-            delattr(sys.modules[__name__], part)
+        if hasattr(sys.modules[package], part):
+            delattr(sys.modules[package], part)
     return gone
+
+
+def fresh(*parts: str) -> list[str]:
+    """Process-wide services and shared type identities must survive plugin reloads."""
+    return refresh_parts(__name__, *(p for p in parts if p not in {"infra", "actions", "conversation"}))

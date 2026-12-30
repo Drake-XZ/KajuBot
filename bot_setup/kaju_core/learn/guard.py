@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from dataclasses import dataclass, field
+
+from .cards import (
+    build_name_index, familiarity, get, get_live_exact, identity_key, is_generic, live,
+    names_of, norm, valid_alias,
+)
 
 
 @dataclass(frozen=True)
@@ -34,12 +38,7 @@ class DigestContext:
     deltas: list[dict] = field(default_factory=list)
 
 
-def identity_key(name: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", name).casefold().split())
-
-
 def mature(card, policy):
-    from .book import familiarity
     facts = {identity_key(f["x"]) for f in card.get("facts", []) if f.get("sure", True) and f.get("x")}
     return (len(set(card.get("days", []))) >= policy.mature_days
             or len(facts - {""}) >= policy.mature_facts
@@ -74,7 +73,6 @@ def resolve_merge_graph(proposals) -> set[str]:
 
 
 def _works(book, card):
-    from .book import get, norm
     what = card.get("what", "")
     works = set(re.findall(r"《([^》]+)》", what))
     origin = re.match(r"^(?:出自|来自|属于)?([^《》，。]{2,16}?)(?:里|中)的(?:人物|角色)", what)
@@ -90,7 +88,6 @@ def _works(book, card):
 
 
 def _short_role(book, a, b, policy):
-    from .book import is_generic, live, names_of
     long, short = a["name"], b["name"]
     if not (policy.allow_role_short_name and a["kind"] == b["kind"] == "角色"
             and re.fullmatch(r"[一-鿿]{3,4}", long) and long[1:] == short
@@ -109,7 +106,6 @@ def _versions(key):
 
 def decide_merge(book, keep_id, drop_id, *, ids, ctx, policy, now) -> str:
     """返回 invalid / pending / merge。保留方向固定，绝不替模型反转提案。"""
-    from .book import build_name_index, get_live_exact, names_of, norm, valid_alias
     if not valid_pair(keep_id, drop_id):
         return "invalid"
     pair = {keep_id, drop_id}

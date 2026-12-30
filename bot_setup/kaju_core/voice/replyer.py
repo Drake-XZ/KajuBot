@@ -18,19 +18,15 @@ from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
-import json
 import math
-import os
 import re
 import time
 
 from kaju_core import people
-from kaju_core.learn.phrases import voice_fit
+from kaju_core.learn.examples import example_query, load_bank
 from kaju_core.learn.shape import Shape, shape_similarity, signature, strong_skeleton
 from kaju_core.voice import brain, continuation, rewrite
 
-BANK_FILE = ("kaju_style", "replyer_bank.json")
-LEARNED_FILE = "replyer_learned.json"  # 从真实聊天里长的例句（11-20 晚）
 # 回复器看的聊天里她自己那几行（11-18 晚，照 MaiBot 的“{bot_name}(你)”：自己说过的话和别人的分清）
 ME_LABEL = "佳树(你)"
 CHAT_NOTE = (f"最近的聊天（标着“{ME_LABEL}”的是你自己说过的话，注意和别人的区分；“（回复X：…）”是这句在回谁的哪句话，"
@@ -49,8 +45,6 @@ STYLE = """说话方式：
 - 聊天里群友说“AI”“机器人”“模型”“训练”，说的是群里别的 AI，不是你：不说自己是不是 AI（不否认、不承认、不说“才不是 AI”），
   也不从 AI、训练数据的角度说话，只照指导接话题本身。
 - 硬边界：没有工具回执绝不声称已发说说、已存表情、已设提醒或已发群消息；没有持久化记录不声称已记住长期事项；缺历史不编造共同经历；绝不在正文里写 [sticker:...]、[meme:...]、[emoji:...]、&&...&& 等原始标签，也不直呼英文表情分类名（配图由系统自动附带）；若被要求直接回复但发现需要查资料、用工具或复杂推理，只输出 [NEEDS_BRAIN]。"""
-
-_bank_cache: tuple = ((), [])
 
 STYLE_EXAMPLES = {
     "群聊": [
@@ -146,55 +140,12 @@ def user_prompt(kind: str, title: str, ctx: list[str], plan: dict, said: str = "
             f"大脑的指导：\n{plan_text(plan)}\n\n请直接以佳树本人视角回应眼前这个人，只输出你要发的话。")
 
 
-def _read_bank(path: str, learned: bool) -> list[dict]:
-    try:
-        d = json.load(open(path, encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if learned:  # 从真实聊天里长的（kaju_learn 每晚挑，kaju_core\learn\phrases.py）：{items: [...]}，只要还在用的
-        d = [x for x in (d.get("items") if isinstance(d, dict) else None) or []
-             if isinstance(x, dict) and x.get("status", "active") == "active" and voice_fit(str(x.get("line") or ""))]
-    return [b for b in d if isinstance(b, dict) and b.get("vec") and b.get("line")]
-
-
-def load_bank(path: str = "", learned_path: str | None = None) -> list[dict]:
-    """原来的例子库 + 从真实聊天里学到的（11-20 晚，replyer_learned.json，src = "live"）；两个文件按改动时间缓存。"""
-    global _bank_cache
-    if not path:
-        try:
-            from kaju_core import paths
-            folder = paths.self_dir(BANK_FILE[0])
-        except Exception:  # noqa: BLE001
-            return []
-        path = os.path.join(folder, BANK_FILE[1])
-        if learned_path is None:
-            learned_path = os.path.join(folder, LEARNED_FILE)
-    files = [(path, False)] + ([(learned_path, True)] if learned_path else [])
-    mt = []
-    for f, _ in files:
-        try:  # 改动时间 + 大小：同一毫秒里改了两次（删一句例句）时间可能一样，大小会变
-            st = os.stat(f)
-            mt.append((st.st_mtime_ns, st.st_size))
-        except OSError:
-            mt.append((0, 0))
-    key = (path, learned_path, tuple(mt))
-    if key != _bank_cache[0]:
-        _bank_cache = (key, [b for f, lr in files if os.path.exists(f) for b in _read_bank(f, lr)])
-    return _bank_cache[1]
-
-
 def _cos(a, b) -> float:
     n = sum(x * y for x, y in zip(a, b))
     d = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
     return n / d if d else 0.0
 
 
-_SPEAKER_HEAD = re.compile(
-    r"^(?:\d{1,2}:\d{2}\s+)?"
-    r"(?:\[发言人：[^\]]*\]\s*|(?!(?:https?|ftp):)(?!\d{1,2}:\d{2}(?!\d))([^：:\n]{1,20})[：:]\s*)"
-)
-_QUOTE_HEAD = re.compile(r"（(?:回复|引用)[^）]*?：")
-_QUERY_NOISE = re.compile(r"佳树\(你\)|@佳树|兄长大人|佳树")
 _NON_WORD = re.compile(r"[\s\d\W_]+")
 MIN_QUERY_CHARS = 3
 # 群聊不抽私聊撒娇 / 哄睡 / 叮嘱吃饭类例句，免得把群聊语气带偏成私聊腔
@@ -202,23 +153,6 @@ _PRIVATE_ONLY = re.compile(
     r"撒娇|撒撒娇|被窝|钻被窝|黏人|早安|晚安|睡吧|快去睡|想兄长大人|想哥|"
     r"陪着兄长大人|陪兄长大人|帮兄长大人|给兄长大人煮|给兄长大人做|心疼兄长大人|吃过午饭了吗|吃过饭了吗|吃饱了吗"
 )
-
-
-def example_query(said: str, title: str = "") -> str:
-    """挑例子用的那句：对方的话本身，去掉发言人标注、称呼前缀和称呼（称呼到处都有，会把例子拉向“带称呼的”而不是“同话题的”）。"""
-    s = str(said or "").strip()
-    who = ""
-    m = _SPEAKER_HEAD.match(s)
-    if m:
-        who = (m.group(1) or "").strip()
-        s = s[m.end():]
-    s = _QUOTE_HEAD.sub("（", s)
-    s = _QUERY_NOISE.sub("", s)
-    for name in (title, who):
-        name = str(name or "").strip()
-        if len(name) >= 2:
-            s = s.replace(name, "")
-    return s.strip()[:200]
 
 
 def query_usable(q: str, min_chars: int = MIN_QUERY_CHARS) -> bool:

@@ -48,7 +48,7 @@ import zoneinfo
 from typing import Any
 from kaju_core.slots import generate_slot  # noqa: E402  每项工作一格（11-18）
 from kaju_core import parts, paths, people  # noqa: E402
-from kaju_core.mem.search import normalize_platform, qualified_chat  # noqa: E402
+from kaju_core.infra.keys import normalize_platform, qualified_chat  # noqa: E402
 from kaju_core.life.diary import read_captions  # noqa: E402
 from kaju_core.learn import book as B  # noqa: E402
 from kaju_core.learn import extract as X  # noqa: E402
@@ -1147,12 +1147,12 @@ class LearnMind:
                                       policy=shape_policy, titles=titles)
         st["picked"] = len(got)
         if got:
-            from kaju_core.voice import replyer
-            vecs = await self._embed([replyer.example_query(g["situation"]) or g["situation"] for g in got])
+            from . import examples
+            vecs = await self._embed([examples.example_query(g["situation"]) or g["situation"] for g in got])
             if not vecs:
                 self.log.info(f"kaju_learn: 学 {day} 的例句：向量服务不在，下次再学")
                 return st
-            base = [b["line"] for b in replyer.load_bank()]
+            base = [b["line"] for b in examples.load_bank()]
             d = PH.load(folder)  # 随读随写
             st.update(PH.add(d, got, vecs, base, now, day, int(self._cfg("phrases.max_total", 200)),
                              shape_policy=shape_policy, titles=titles))

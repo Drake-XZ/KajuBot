@@ -1,7 +1,7 @@
 """Unified single AstrBot bridge plugin (`astrbot_plugin_kaju`).
 
 Owns the explicit dependency container (`KajuContainer`) holding `UnifiedMemoryStore`,
-`HybridRetriever`, `MemeLibrary`, `FollowThroughLedger`, and `CompatRegistry`, plus live
+`HybridRetriever` and `MemeLibrary`, plus live
 privacy-first memory retrieval (`on_llm_request`), memory tools (`search_memory`,
 `ingest_text`), raw message capture, background batch extraction + vector indexing, and
 direct `inner_voice` ingestion for `kaju_heart`.
@@ -25,12 +25,12 @@ from astrbot.api.star import Context, Star, register
 from astrbot.core.agent.message import TextPart
 import kaju_core
 
-kaju_core.fresh("infra", "mem", "actions", "conversation")
+kaju_core.fresh("mem", "memory", "voice")
 
 from kaju_astr import AstrBody, plugin_log  # noqa: E402
-from kaju_astr.compat import CompatRegistry, default_registry  # noqa: E402
-from kaju_core import parts, paths, people  # noqa: E402
-from kaju_core.actions.ledger import FollowThroughLedger  # noqa: E402
+from kaju_astr.delivery import finish_delivery, observe_delivery  # noqa: E402
+from kaju_astr.compat import compat_status  # noqa: E402
+from kaju_core import parts, people  # noqa: E402
 from kaju_core.infra import default_service  # noqa: E402
 from kaju_core.mem import UnifiedMemoryStore  # noqa: E402
 from kaju_core.mem.attribution import source_for  # noqa: E402
@@ -88,9 +88,13 @@ class KajuContainer:
     memory_store: UnifiedMemoryStore
     retriever: HybridRetriever
     memes: MemeLibrary
-    ledger: FollowThroughLedger
-    compat: CompatRegistry
     owner_include_groups: bool = False
+    extracts_messages: bool = False
+
+    def qq_scope(self, chat: str) -> str:
+        if chat.startswith("g"):
+            return "group"
+        return "private_owner" if _is_owner_identity("qq", chat[1:], self.body) else "private_other"
 
     def query_context(self, event: AstrMessageEvent) -> QueryContext:
         platform = normalize_platform(event.get_platform_name() if hasattr(event, "get_platform_name") else "qq")
@@ -188,56 +192,25 @@ class KajuBridge(Star):
         embed = default_service()
         retriever = HybridRetriever(store, embed_service=embed)
         memes = MemeLibrary(self.config.get("meme_dir"))
-        ledger_path = self.config.get("ledger_path") or os.path.join(paths.self_dir("follow_through"), "jobs.json")
-        ledger = FollowThroughLedger(ledger_path)
-        compat = default_registry(log=self.body.log)
-        self.compat_status = compat.install_all()
         self.container = KajuContainer(
             body=self.body,
             memory_store=store,
             retriever=retriever,
             memes=memes,
-            ledger=ledger,
-            compat=compat,
             owner_include_groups=bool(self.config.get("owner_include_groups", False)),
         )
-        self._seed_extract_watermark()
         self._bg_task: asyncio.Task | None = None
         if self.config.get("enable_background_extract", True):
             try:
                 loop = asyncio.get_running_loop()
                 self._bg_task = loop.create_task(self._memory_maintenance_loop())
+                self.container.extracts_messages = bool(self.config.get("enable_raw_capture", True))
             except RuntimeError:
                 pass
         parts.register("kaju_bridge", self.container)
 
-    def _seed_extract_watermark(self) -> None:
-        """Prevent re-extracting already-migrated historical raw_messages on first unified boot."""
-        wm, _ = self.container.memory_store.ops.get_watermark(BatchExtractor.TASK_MAIN)
-        if wm > 0:
-            return
-        with self.container.memory_store.db.readonly() as conn:
-            raw_max = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM raw_messages").fetchone()[0])
-            mem_cnt = int(conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
-        if raw_max > 0 and mem_cnt > 0:
-            for task in (
-                BatchExtractor.TASK_MAIN,
-                BatchExtractor.TASK_KEEPSAKE,
-                BatchExtractor.TASK_LOOP,
-                BatchExtractor.TASK_KNOWLEDGE,
-            ):
-                self.container.memory_store.ops.set_watermark(task, raw_max, {"seeded": True})
-            self.body.log.info(f"kaju_bridge: 初始化批处理记忆水位线为 {raw_max}（跳过已迁移历史消息）")
-
     def _memorix_active(self) -> bool:
-        for s in self.body.stars() or []:
-            if (
-                getattr(s, "name", "") == LEGACY_MEMORIX
-                and getattr(s, "star_cls", None) is not None
-                and getattr(s, "activated", True)
-            ):
-                return True
-        return False
+        return parts.active_plugin(self.body, LEGACY_MEMORIX) is not None
 
     @staticmethod
     def _format_memory_lines(hits: list[dict], *, max_chars: int = 240) -> list[str]:
@@ -264,7 +237,7 @@ class KajuBridge(Star):
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-9000)
     async def capture_incoming(self, event: AstrMessageEvent):
         """Record incoming messages into `kaju_mem.db` `raw_messages` with idempotent source_key."""
-        if not self.config.get("enable_raw_capture", True):
+        if event.get_extra("kaju_raw_id") or not self.config.get("enable_raw_capture", True):
             return
         text = str(event.get_message_str() or "").strip()
         if not text or text.startswith("/"):
@@ -293,26 +266,27 @@ class KajuBridge(Star):
 
     @filter.on_llm_response(priority=-90000)
     async def capture_reply(self, event: AstrMessageEvent, resp: LLMResponse):
-        """Record assistant replies into `raw_messages` for incremental memory extraction."""
-        if not self.config.get("enable_raw_capture", True):
-            return
-        if getattr(resp, "tools_call_name", None):
-            return
+        """Only mark eligible replies here. Persist the actual delivered segments later."""
         reply = str(getattr(resp, "completion_text", "") or "").strip()
-        if not reply or "[SKIP]" in reply.upper() or "[DONE]" in reply.upper():
-            return
+        eligible = (self.config.get("enable_raw_capture", True) and not getattr(resp, "tools_call_name", None)
+                    and reply and "[SKIP]" not in reply.upper() and "[DONE]" not in reply.upper())
+        event.set_extra("kaju_capture_reply", bool(eligible))
+
+    @filter.on_decorating_result(priority=-100002)
+    async def track_delivery(self, event: AstrMessageEvent):
+        # AstrBot may catch a failed segment and still fire after_message_sent.
+        receipts = ("kaju_capture_reply", "_ks_pending_reply", "_ks_attached_meme", "_chime_reply_start")
+        if not event.is_stopped() and any(event.get_extra(key) for key in receipts):
+            observe_delivery(event)
+
+    def _record_sent(self, event, answer):
         ctx = self.container.query_context(event)
-        platform, chat_id, scope = ctx.platform, ctx.chat_id, ctx.scope
+        raw_id = event.get_extra("kaju_raw_id")
         try:
             self.container.memory_store.raw.append(
-                chat_id=chat_id,
-                scope=scope,
-                content=reply[:2000],
-                ts=time.time(),
-                platform=platform,
-                sender_id=str(event.get_self_id() or "") if hasattr(event, "get_self_id") else "",
-                sender_name="佳树",
-                role="assistant",
+                chat_id=ctx.chat_id, scope=ctx.scope, content=answer[:2000], ts=time.time(),
+                platform=ctx.platform, sender_id=str(event.get_self_id() or ""), sender_name="佳树",
+                role="assistant", source_key=f"out:{ctx.platform}:{ctx.chat_id}:{raw_id}" if raw_id else None,
             )
         except Exception as exc:  # noqa: BLE001
             self.body.log.debug(f"kaju_bridge: 回复记录写入跳过: {exc}")
@@ -348,7 +322,11 @@ class KajuBridge(Star):
         except Exception as exc:  # noqa: BLE001
             self.body.log.warning(f"kaju_bridge: 长期记忆检索失败: {type(exc).__name__}: {exc}")
             return
-        hits = res.get("hits") or []
+        shown = set(event.get_extra("memory_weight_keepsakes", []) or [])
+        supplied = event.get_extra("memory_weight_shown") or set()
+        hits = [h for h in res.get("hits") or []
+                if not (h["id"].startswith("ks:") and h["id"][3:] in shown)
+                and not (h.get("kind") == "keepsake" and (h["chat_id"], h["owner_qq"], h["content"]) in supplied)]
         if not hits:
             return
         lines = self._remember_hits(event, query, hits, res.get("degraded_rerank"))
@@ -376,14 +354,17 @@ class KajuBridge(Star):
             event.set_extra("kaju_memory_check", "\n".join(self._format_memory_lines(backed[:3])))
         return lines
 
-    @filter.after_message_sent()
+    @filter.after_message_sent(priority=10000)
     async def credit_recalled(self, event: AstrMessageEvent):
+        capture = event.get_extra("kaju_capture_reply")
+        event.set_extra("kaju_capture_reply", False)
+        answer = finish_delivery(event)
+        if not answer or event.is_stopped() or event.get_extra("_chime_undone"):
+            return
+        if capture:
+            self._record_sent(event, answer)
         ids = event.get_extra("kaju_mem_hits")
         if not ids:
-            return
-        parts = getattr(event.get_result(), "chain", None) or []
-        answer = " ".join(part if isinstance(part, str) else str(getattr(part, "text", "")) for part in parts)
-        if not answer.strip():
             return
         event.set_extra("kaju_mem_hits", [])
         said = event.get_message_str() or ""
@@ -421,7 +402,11 @@ class KajuBridge(Star):
         ctx = self.container.query_context(event)
         limit = max(1, min(int(top_k or 6), 12))
         res = await self.container.retriever.search_memories(q, ctx, top_k=limit, turn=event)
-        hits = res.get("hits") or []
+        shown = set(event.get_extra("memory_weight_keepsakes", []) or [])
+        supplied = event.get_extra("memory_weight_shown") or set()
+        hits = [h for h in res.get("hits") or []
+                if not (h["id"].startswith("ks:") and h["id"][3:] in shown)
+                and not (h.get("kind") == "keepsake" and (h["chat_id"], h["owner_qq"], h["content"]) in supplied)]
         if not hits:
             return "未找到与该查询相关的长期记忆。"
         lines = self._remember_hits(event, q, hits, res.get("degraded_rerank"), max_chars=320)
@@ -505,7 +490,11 @@ class KajuBridge(Star):
         extractor = BatchExtractor(
             self.container.memory_store, self.body, owner_qq=_resolve_owner_qq(self.body)
         )
-        out["extracted"] = await extractor.run_once(max_messages=100, min_segment_messages=2)
+        try:
+            out["extracted"] = await extractor.run_once(max_messages=100, min_segment_messages=2)
+        except Exception as exc:
+            self.body.log.warning(f"kaju_bridge: 后台记忆整理出错: {type(exc).__name__}: {exc}")
+            out["extracted"] = {"error": type(exc).__name__}
         embed = getattr(self.container.retriever, "embed", None)
         if embed is not None:
             try:
@@ -536,14 +525,15 @@ class KajuBridge(Star):
         counts = self.container.memory_store.memories.count_by_status()
         vec_total = self.container.memory_store.index.vector_count()
         embed_status = await self._probe_embed_status()
-        degraded = [k for k, v in self.compat_status.items() if v.get("degraded")]
+        status = compat_status()
+        degraded = [k for k, v in status.items() if v.get("degraded")]
         mx_state = "运行中（兼容过渡）" if self._memorix_active() else "已退役（kaju_mem 接管）"
         lines = [
             f"kaju_mem.db: {'OK' if ok else 'CORRUPT'}（{counts}，向量 {vec_total} 条）",
             f"向量服务: {embed_status}",
             f"旧版 memorix: {mx_state}",
             f"原生表情分类: {len(self.container.memes.categories())} 类",
-            f"兼容补丁: {len(self.compat_status)} 项（降级 {len(degraded)} 项）",
+            f"兼容补丁: {len(status)} 项（降级 {len(degraded)} 项）",
         ]
         try:
             from kaju_core.senses import budget
@@ -561,6 +551,5 @@ class KajuBridge(Star):
             await asyncio.gather(self._bg_task, return_exceptions=True)
             self._bg_task = None
         parts.unregister("kaju_bridge", self.container)
-        self.container.compat.uninstall_all()
         self.container.memory_store.close()
         await default_service().close()

@@ -105,8 +105,11 @@ class TestFollowThroughLedgerAndSafety(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ledger.claim(jid_ro, kind="follow_up", chat="g1", turn_id="turn-2",
                                      actions=["search"], has_side_effect=False, now=102))
 
-        # Simulate process restart while both jobs were still "running"
-        restarted = FollowThroughLedger(path)
+        # A passive reader must not rewrite live jobs. Only the executor recovers after restart.
+        before = path.read_bytes()
+        self.assertFalse(FollowThroughLedger(path).reconciled)
+        self.assertEqual(path.read_bytes(), before)
+        restarted = FollowThroughLedger.for_process(path)
         self.assertEqual(set(restarted.reconciled), {jid_se, jid_ro})
         self.assertEqual(restarted.get(jid_se)["status"], STATUS_UNCERTAIN_TIMEOUT)
         self.assertEqual(restarted.get(jid_ro)["status"], STATUS_FAILED_CLEAN)
@@ -115,6 +118,18 @@ class TestFollowThroughLedgerAndSafety(unittest.IsolatedAsyncioTestCase):
                                          actions=["qzone"], has_side_effect=True, now=200))
         self.assertTrue(restarted.claim(jid_ro, kind="follow_up", chat="g1", turn_id="turn-2",
                                         actions=["search"], has_side_effect=False, now=200))
+
+    async def test_reload_preserves_inflight_executor(self):
+        first, _, path = await self._make_ft(["p1"], agent_fn=AsyncMock())
+        args = dict(kind="follow_up", chat="g1", actions=["qzone"], has_side_effect=True)
+        self.assertTrue(first.ledger.claim("live", **args))
+        before = path.read_bytes()
+        second, _, _ = await self._make_ft(["p1"], agent_fn=AsyncMock())
+        self.assertIs(first.ledger, second.ledger)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(second.ledger.claim("live", **args))
+        first.ledger.finish("live", STATUS_SUCCEEDED)
+        self.assertEqual(second.ledger.get("live")["status"], STATUS_SUCCEEDED)
 
     async def _make_ft(self, pids, *, agent_fn, style_text="好啦"):
         ctx = Context()

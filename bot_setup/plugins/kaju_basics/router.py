@@ -22,11 +22,12 @@ import json
 import os
 import re
 import time
+from types import SimpleNamespace
 
+from kaju_astr.compat import ORIG as ORIG, RouterHooks, router_registry
 from kaju_core.senses import budget, health
 from kaju_core import slots
 
-ORIG = "_kaju_router_orig"
 BIG_CHARS = 12_000
 CANCEL_COUNTS = 20.0  # 等了这么多秒才被外面取消 = 算一次失败
 PROBE_PROMPT = "回一个字：好"
@@ -262,6 +263,7 @@ class Router:
         self.get_cfg = get_cfg
         self.log = log
         self._probe_task = None
+        self._hooks = RouterHooks()
         # 2026-11-19：看图的 Gemini 开着时返回 True（main.py 设）。AstrBot 先定后备链、后跑 OnLLMRequest
         # 把图看成文字，所以只带图的消息里只认文字的 Claude 原来一个都进不了链；现在排在所有能看图的后面兜底
         self.images_become_text = lambda: bool(False)
@@ -353,12 +355,9 @@ class Router:
 
     # ---- 聊天主流程：AstrBot 的 _select_provider / _get_fallback_chat_providers
     def install(self) -> bool:
-        try:
-            import astrbot.core.astr_main_agent as am
-        except Exception:  # noqa: BLE001
+        status = router_registry(self, log=SimpleNamespace(warning=self.log)).install_all()
+        if not status["astr_main_agent_provider_select"]["installed"]:
             return False
-        self._patch_agent(am)
-        self._patch_runner()
         self._patch_body()
         self._patch_providers()
         return True
@@ -379,13 +378,10 @@ class Router:
         why = skip_reason(acc, [account_of(p) for p in later], failed)
         return why, attempt_limit(dict(self.get_cfg()), _want.get()), host_of(acc)
 
-    def _patch_runner(self) -> None:
-        try:
+    def _patch_runner(self, R=None) -> bool:
+        if R is None:
             from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner as R
-        except Exception:  # noqa: BLE001
-            return
-        orig = R.__dict__.get(ORIG) or R._iter_llm_responses
-        setattr(R, ORIG, orig)
+        orig = self._hooks.original(R, "_iter_llm_responses")
         router = self
 
         @functools.wraps(orig)
@@ -432,16 +428,16 @@ class Router:
                 except Exception:  # noqa: BLE001
                     pass
 
-        R._iter_llm_responses = _iter_llm_responses
+        return self._hooks.replace(R, _iter_llm_responses=_iter_llm_responses)
 
-    def _patch_agent(self, am) -> None:
-        origs = am.__dict__.get(ORIG) or {"sel": am._select_provider, "fb": am._get_fallback_chat_providers}
-        setattr(am, ORIG, origs)
+    def _patch_agent(self, am) -> bool:
+        select = self._hooks.original(am, "_select_provider")
+        fallback = self._hooks.original(am, "_get_fallback_chat_providers")
         router = self
 
-        @functools.wraps(origs["sel"])
+        @functools.wraps(select)
         async def _select_provider(event, plugin_context):
-            prov = await origs["sel"](event, plugin_context)
+            prov = await select(event, plugin_context)
             try:
                 if prov is None or not router.on() or event.get_extra("selected_provider"):
                     return prov  # 别处点名用哪个模型：不管
@@ -467,16 +463,16 @@ class Router:
                 router.log(f"kaju_basics: 挑模型出错，照配置的顺序 {type(e).__name__}: {e}")
                 return prov
 
-        @functools.wraps(origs["fb"])
+        @functools.wraps(fallback)
         def _get_fallback_chat_providers(provider, plugin_context, fallback_ids):
             ordered = _order.get()
             if ordered and ordered[0] == _pid(provider):
                 _order.set(None)
-                return origs["fb"](provider, plugin_context, ordered[1:])
-            return origs["fb"](provider, plugin_context, fallback_ids)
+                return fallback(provider, plugin_context, ordered[1:])
+            return fallback(provider, plugin_context, fallback_ids)
 
-        am._select_provider = _select_provider
-        am._get_fallback_chat_providers = _get_fallback_chat_providers
+        return self._hooks.replace(am, _select_provider=_select_provider,
+                                   _get_fallback_chat_providers=_get_fallback_chat_providers)
 
     # ---- 心情、记忆、核对这些直接调主模型的：AstrBody.generate 的后备链
     def _patch_body(self) -> None:
@@ -484,11 +480,11 @@ class Router:
             from kaju_astr import AstrBody
         except Exception:  # noqa: BLE001
             return
-        origs = AstrBody.__dict__.get(ORIG) or {"gen": AstrBody.generate, "fb": AstrBody._fallbacks}
-        setattr(AstrBody, ORIG, origs)
+        generate_orig = self._hooks.original(AstrBody, "generate")
+        fallbacks_orig = self._hooks.original(AstrBody, "_fallbacks")
         router = self
 
-        @functools.wraps(origs["gen"])
+        @functools.wraps(generate_orig)
         async def generate(body, model_id, prompt, system="", timeout=None):
             ranked = None
             try:
@@ -498,32 +494,30 @@ class Router:
                 router.log(f"kaju_basics: 挑模型出错，照配置的顺序 {type(e).__name__}: {e}")
                 ranked = None
             if not ranked:
-                return await origs["gen"](body, model_id, prompt, system, timeout)
+                return await generate_orig(body, model_id, prompt, system, timeout)
             token = _order.set([x["pid"] for x in ranked])
             try:
-                return await origs["gen"](body, ranked[0]["pid"], prompt, system, timeout)
+                return await generate_orig(body, ranked[0]["pid"], prompt, system, timeout)
             finally:
                 _order.reset(token)
 
-        @functools.wraps(origs["fb"])
+        @functools.wraps(fallbacks_orig)
         def _fallbacks(body, pid):
             ordered = _order.get()
             if ordered and ordered[0] == pid:
                 return ordered[1:]
-            return origs["fb"](body, pid)
+            return fallbacks_orig(body, pid)
 
-        AstrBody.generate = generate
-        AstrBody._fallbacks = _fallbacks
+        self._hooks.replace(AstrBody, generate=generate, _fallbacks=_fallbacks)
 
     # ---- 记成绩：每个提供方类的 text_chat
     def _patch_providers(self) -> list[str]:
         done = []
         for prov in self._all_chat():
             cls = type(prov)
-            if ORIG in cls.__dict__ or not hasattr(cls, "text_chat"):
+            if self._hooks.owns(cls) or not hasattr(cls, "text_chat"):
                 continue
-            orig = cls.text_chat
-            setattr(cls, ORIG, orig)
+            orig = self._hooks.original(cls, "text_chat")
             router = self
 
             @functools.wraps(orig)
@@ -566,7 +560,7 @@ class Router:
                                 health.classify_error(getattr(resp, "completion_text", "")) if bad else "")
                 return resp
 
-            cls.text_chat = text_chat
+            self._hooks.replace(cls, text_chat=text_chat)
             done.append(cls.__name__)
         return done
 
@@ -638,33 +632,4 @@ class Router:
     def uninstall(self) -> None:
         if self._probe_task is not None:
             self._probe_task.cancel()
-        try:
-            import astrbot.core.astr_main_agent as am
-            origs = am.__dict__.get(ORIG)
-            if origs:
-                am._select_provider, am._get_fallback_chat_providers = origs["sel"], origs["fb"]
-                delattr(am, ORIG)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner as R
-            orig = R.__dict__.get(ORIG)
-            if orig is not None:
-                R._iter_llm_responses = orig
-                delattr(R, ORIG)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            from kaju_astr import AstrBody
-            origs = AstrBody.__dict__.get(ORIG)
-            if origs:
-                AstrBody.generate, AstrBody._fallbacks = origs["gen"], origs["fb"]
-                delattr(AstrBody, ORIG)
-        except Exception:  # noqa: BLE001
-            pass
-        for prov in self._all_chat():
-            cls = type(prov)
-            orig = cls.__dict__.get(ORIG)
-            if orig is not None:
-                cls.text_chat = orig
-                delattr(cls, ORIG)
+        self._hooks.restore()

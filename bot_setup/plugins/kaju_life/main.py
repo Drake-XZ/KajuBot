@@ -12,12 +12,13 @@
 """
 
 import sys
+from types import SimpleNamespace
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
 import kaju_core
-kaju_core.fresh("infra", "life")  # 热重载这个插件时，重新部署过的 kaju_core.life 也跟着换新
+kaju_core.fresh("life")  # 热重载这个插件时，重新部署过的 kaju_core.life 也跟着换新
 from kaju_core.life.mind import *  # noqa: E402,F401,F403 — 老名字（常量、函数）：测试和别处还从这里拿
 from kaju_core.life.mind import PLUGIN_NAME, LifeMind  # noqa: E402
 from kaju_astr import AstrBody, plugin_log  # noqa: E402
@@ -43,7 +44,8 @@ class KajuLife(LifeMind, Star):
 
     @filter.on_llm_response(priority=-100000)
     async def log_reply(self, event: AstrMessageEvent, resp: LLMResponse):
-        if event.get_group_id() or event.get_extra("_ks_meme_file"):
+        if (event.get_group_id() or event.get_extra("_ks_meme_file") or event.get_extra("kaju_capture_reply")
+                or event.get_extra("_ks_pending_reply")):
             event.set_extra("_kaju_life_group_reply", resp)
             return
         return await LifeMind.log_reply(self, event, resp)
@@ -53,6 +55,13 @@ class KajuLife(LifeMind, Star):
         resp = event.get_extra("_kaju_life_group_reply")
         if resp is not None:
             event.set_extra("_kaju_life_group_reply", None)
+            if event.is_stopped() or event.get_extra("_chime_undone"):
+                return
+            sent = event.get_extra("kaju_sent_text")
+            if sent is not None:
+                if not sent:
+                    return
+                resp = SimpleNamespace(completion_text=sent)
             await LifeMind.log_reply(self, event, resp)
 
     @filter.on_llm_request(priority=-500)  # 每轮都变，放在系统提示后面，不打乱前面稳定的部分

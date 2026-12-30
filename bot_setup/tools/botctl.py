@@ -55,10 +55,10 @@ def online() -> bool:
     return _astrbot_client.online(BASE)
 
 
-def deploy(names: list[str]) -> list[str]:
+def deploy(names: list[str]) -> list[str] | None:
     """部署；返回 kaju_core 里改了的块对应的插件（--reload 时一起重载）。"""
     plugins = [n for n in names if n != "kaju_core"]
-    core_users: list[str] = []
+    core_users: list[str] | None = []
     if not names or len(plugins) < len(names):
         core_users = kajudata.deploy_core()
         if names and not plugins:
@@ -138,7 +138,7 @@ if __name__ == "__main__":
     elif cmd == "deploy":
         targets = [a for a in rest if a != "--reload"]
         core_users = deploy(targets)
-        if "--reload" in rest:
+        if "--reload" in rest and core_users is not None:
             named = [t for t in targets if t != "kaju_core"]
             if targets:  # 写了的插件 + kaju_core 里改了的块对应的插件（它们开头的 fresh() 会换上新的）
                 reload(list(dict.fromkeys(named + core_users)))

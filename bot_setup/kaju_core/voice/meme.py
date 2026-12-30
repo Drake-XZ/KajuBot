@@ -14,7 +14,9 @@ import random
 import re
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
@@ -47,6 +49,16 @@ def reaction_category(emotion: str) -> str:
         if any(cue in emotion for cue in cues):
             return category
     return ""
+
+
+def selection_intent(plan: dict | None, inline_cat: str, *, allow_auto: bool = True) -> tuple[str, bool]:
+    """Only explicit requests bypass frequency limits. Legacy turns may name an image inline."""
+    plan = plan or {}
+    want = str(plan.get("表情包") or "").strip() if plan else inline_cat
+    if want or not allow_auto:
+        return want, bool(want)
+    want = plan.get("建议配图") or inline_cat or reaction_category(plan.get("情绪", ""))
+    return ("" if want in ("无", "不发") else want), False
 
 
 def auto_percent(root: Path) -> int | None:
@@ -92,6 +104,25 @@ def extract_meme_intent(text: str) -> tuple[str, str]:
     return "\n".join(out_lines).strip(), found
 
 
+@dataclass(eq=False, frozen=True)
+class MemeReservation:
+    """One pending attachment. Only its own send receipt may consume the reservation."""
+
+    library: MemeLibrary
+    chat_id: str
+    image: Path
+    category: str
+
+    def finish(self, sent: bool, *, now: float | None = None) -> None:
+        lib = self.library
+        with lib._lock:
+            if lib._pending.pop(self, None) is None or not sent:
+                return
+            recent = lib._recent.setdefault(self.chat_id, deque(maxlen=lib._recent_window))
+            recent.append(str(self.image))
+            lib._last_sent[self.chat_id] = time.time() if now is None else now
+
+
 class MemeLibrary:
     """Direct local meme selector with alias mapping, per-chat cooldown, and recent de-dup."""
 
@@ -106,6 +137,8 @@ class MemeLibrary:
         self._recent: dict[str, deque[str]] = {}
         self._recent_window = max(1, int(recent_window))
         self._last_sent: dict[str, float] = {}
+        self._pending: dict[MemeReservation, float] = {}
+        self._lock = Lock()
         self._rng = random.Random()
         self._cache_sig: tuple = ()
         self._catalog: dict[str, str] = {}
@@ -235,8 +268,16 @@ class MemeLibrary:
         force: bool = False,
         now: float | None = None,
     ) -> Path | None:
-        """Select a non-recent meme image path for `raw_category`, respecting per-chat cooldown."""
-        self.reload_if_changed()
+        """Immediate selection for synchronous callers without a separate send stage."""
+        pick = self.reserve_image(raw_category, chat_id, force=force, now=now)
+        if pick is None:
+            return None
+        pick.finish(True, now=now)
+        return pick.image
+
+    def reserve_image(self, raw_category: str, chat_id: str, *, force: bool = False,
+                      now: float | None = None) -> MemeReservation | None:
+        """Reserve without charging cooldown or history until the adapter confirms delivery."""
         canon = self.resolve_category(raw_category)
         pool = self._files.get(canon)
         if not pool:
@@ -249,20 +290,29 @@ class MemeLibrary:
                 owner = people.owner()
                 if not owner or chat_id != f"p{owner}":
                     return None
-        now = time.time() if now is None else float(now)
         if not force:
-            if now - self._last_sent.get(chat_id, 0.0) < self.cooldown_seconds:
-                return None
             try:
                 percent = auto_percent(self.root)
             except (OSError, ValueError):
                 return None  # 设置异常时不主动发，也不影响正文或明确点图。
             probability = self.default_prob if percent is None else percent / 100
-            if self._rng.random() >= probability:
-                return None
-        recent = self._recent.setdefault(chat_id, deque(maxlen=self._recent_window))
-        fresh = [p for p in pool if str(p) not in recent]
-        chosen = self._rng.choice(fresh or pool)
-        recent.append(str(chosen))
-        self._last_sent[chat_id] = now
-        return chosen
+        with self._lock:
+            now = time.time() if now is None else float(now)
+            pending = set()
+            for pick, deadline in list(self._pending.items()):
+                if deadline <= now:
+                    del self._pending[pick]
+                elif pick.chat_id == chat_id:
+                    pending.add(pick.image)
+            if not force:
+                last = self._last_sent.get(chat_id)
+                if pending or (last is not None and now - last < self.cooldown_seconds):
+                    return None
+                if self._rng.random() >= probability:
+                    return None
+            recent = self._recent.get(chat_id, ())
+            available = [p for p in pool if p not in pending] or pool
+            fresh = [p for p in available if str(p) not in recent]
+            pick = MemeReservation(self, chat_id, self._rng.choice(fresh or available), canon)
+            self._pending[pick] = now + 60  # A lost after_message_sent must not block later turns.
+            return pick

@@ -37,3 +37,10 @@ def find(attr: str):
 
 def names() -> list[str]:
     return list(_parts)
+
+
+def active_plugin(body, name: str):
+    """Find an activated external plugin without caching a stale instance."""
+    return next((s.star_cls for s in body.stars() or []
+                 if getattr(s, "name", "") == name and getattr(s, "activated", True)
+                 and getattr(s, "star_cls", None) is not None), None)

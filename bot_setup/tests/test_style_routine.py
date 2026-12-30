@@ -14,7 +14,8 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE / "stubs"), str(HERE.parent / "plugins"), str(HERE.parent)]
 os.environ["STUB_DATA"] = tempfile.mkdtemp()
 
-from astrbot.api.event import AstrMessageEvent  # noqa: E402
+from astrbot.api.event import AstrMessageEvent, MessageChain  # noqa: E402
+from astrbot.api.message_components import Image, Plain  # noqa: E402
 from astrbot.api.provider import LLMResponse  # noqa: E402
 from astrbot.api.star import Context  # noqa: E402
 from kaju_core.voice import continuation, replyer, routine  # noqa: E402
@@ -353,6 +354,7 @@ class RoutineLive(unittest.IsolatedAsyncioTestCase):
         umo = self.ev.unified_msg_origin
         self.assertFalse(style._example_ids[umo])
         await style.after_reply(self.ev, LLMResponse(FRESH))
+        await style.confirm_sent(self.ev)
         self.assertEqual(list(style._example_ids[umo]), [("1",)])
         self.assertEqual(style._sent_of(umo)[-1], FRESH)
 
@@ -387,23 +389,83 @@ class RoutineLive(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(states["a"], states["b"])
 
     async def test_sent_receipt_and_late_cancellation(self):
-        from smart_chime_in.main import SmartChimeIn
-        plugin = SmartChimeIn(Context())
         style = self.make([])
         ev = self.ev
         umo = ev.unified_msg_origin
         for cancelled in (True, False):
             event = AstrMessageEvent()
-            await plugin.show_late_messages(event, None)
             event.set_extra("_ks_example_ids", ("winner",))
             await style.after_reply(event, LLMResponse(FRESH))
             self.assertFalse(style._example_ids[umo])
             if cancelled:
                 event.stop_event()
-            await plugin.mark_spoke(event)
-            await plugin.mark_spoke(event)
+            await style.confirm_sent(event)
+            await style.confirm_sent(event)
         self.assertEqual(list(style._example_ids[umo]), [("winner",)])
         self.assertEqual(list(style._sent_of(umo)), [OLD, FRESH])
+
+    async def test_only_sent_segments_affect_history_chime_and_coverage(self):
+        from smart_chime_in.main import SmartChimeIn
+        plugin = SmartChimeIn(Context())
+        style = self.make([])
+        for mode in ("failed", "cancelled", "partial", "image_only", "complete"):
+            with self.subTest(mode=mode):
+                event = AstrMessageEvent(group=mode, sender="guest")
+                umo = event.unified_msg_origin
+                st = plugin._groups[umo]
+                st.last_spoke = 42.0
+                st.chime_times.append(st.last_spoke)
+                event.set_extra("_chime_in", True)
+                event.set_extra("_chime_prev_spoke", 12.0)
+                event.set_extra("_ks_replan_coverage", {"processed_ids": ["msg"], "watermark": 100.0})
+                plugin._arm_undo(event, st)
+                await plugin.show_late_messages(event, None)
+                parts = [Plain("收到"), Plain("喝汤了吗？"), Image()]
+                event.set_result(MessageChain(parts))
+                await style.after_reply(event, LLMResponse("收到\n喝汤了吗？"))
+                await plugin.mark_reply_start(event)
+                actual = {"failed": [], "partial": parts[:1], "image_only": parts[2:]}.get(mode, parts)
+                event.set_extra("kaju_delivered_parts", actual)
+                event.set_extra("kaju_sent_text", "\n".join(c.text for c in actual if isinstance(c, Plain)))
+                if mode == "cancelled":
+                    event.stop_event()
+                for _ in range(2):
+                    await style.confirm_sent(event)
+                    await plugin.mark_spoke(event)
+                expected = {"partial": ["收到"], "complete": ["收到\n喝汤了吗？"]}.get(mode, [])
+                self.assertEqual(list(style._sent_of(umo)), expected)
+                self.assertEqual(list(style._replies[umo]), expected)
+                self.assertEqual(len(style._example_ids[umo]), len(expected))
+                self.assertEqual("guest" in st.partners, mode == "complete")
+                self.assertEqual("msg" in st.replan_ids, mode == "complete")
+                if mode in ("failed", "cancelled"):
+                    self.assertFalse(st.chime_times)
+                    self.assertEqual((st.last_spoke, st.seen_until), (12.0, 0.0))
+                    self.assertEqual(st.reply_start, st.reply_end)
+                else:
+                    self.assertGreater(st.last_spoke, 42.0)
+                    self.assertEqual(st.reply_end[1], "guest")
+
+    async def test_failed_direct_wake_does_not_undo_newer_delivery(self):
+        from smart_chime_in.main import SmartChimeIn
+        plugin = SmartChimeIn(Context(), {"wake_hold": False, "late_messages": False})
+        for newer in (False, True):
+            event = AstrMessageEvent(group=f"group-{newer}", sender="guest", text="hello")
+            event.is_at_or_wake_command = True
+            st = plugin._groups[event.unified_msg_origin]
+            st.last_spoke = st.partners["guest"] = st.seen_until = 1.0
+            async for _ in plugin.maybe_chime_in(event):
+                self.fail("direct wake should not create a second request")
+            await plugin.show_late_messages(event, None)
+            event.set_result(MessageChain([Plain("hello")]))
+            await plugin.mark_reply_start(event)
+            event.set_extra("kaju_delivered_parts", [])
+            if newer:
+                st.last_spoke = st.partners["guest"] = st.seen_until = 2.0
+                st.reply_start = (2.0, "other")
+            await plugin.mark_spoke(event)
+            self.assertEqual((st.last_spoke, st.partners["guest"], st.seen_until), (2.0 if newer else 1.0,) * 3)
+            self.assertEqual(st.reply_start, (2.0, "other") if newer else (0.0, ""))
 
     async def test_shape_risk_preserves_text(self):
         text = "兄长大人辛苦啦\n佳树在听呢"

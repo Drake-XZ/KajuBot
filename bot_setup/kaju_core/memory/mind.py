@@ -260,14 +260,7 @@ class MemoryMind:
         return out
 
     def _memorix(self):
-        for s in self.body.stars() or []:
-            if (
-                getattr(s, "name", "") == MEMORIX
-                and getattr(s, "star_cls", None) is not None
-                and getattr(s, "activated", True)
-            ):
-                return s.star_cls
-        return None
+        return parts.active_plugin(self.body, MEMORIX)
 
     async def _ask(self, system: str, prompt: str) -> str:
         return await generate_slot(self.body, "memory", prompt, system, timeout=float(self._cfg("timeout_seconds", 120)))
@@ -921,7 +914,12 @@ class MemoryMind:
             if not any(r.get("u") == "self" for r in batch) and not any("佳树" in str(r.get("x", "")) for r in others):
                 return 0
         qqs = {str(r.get("u")) for r in others}
-        known = [lp for lp in self._current_items("loops", chat, qqs) if loops.visible(lp, lp["qq"], chat)]
+        known = [lp for lp in self._current_items("loops", chat, qqs, now=now) if loops.visible(lp, lp["qq"], chat)]
+        bridge = parts.get("kaju_bridge")
+        scope = bridge.qq_scope(chat) if bridge else ""
+        if (not known and bridge and bridge.extracts_messages
+                and bridge.memory_store.raw.captured_qq(chat, scope, others)):
+            return 0  # unified extraction already covers discovery; only this hook understands updates
         labels = self.labels()
         at = float(batch[-1].get("ts") or now)
         today = self._today(at)
@@ -940,12 +938,23 @@ class MemoryMind:
         except Exception as exc:  # noqa: BLE001
             self.log.warning(f"memory_weight: 看未了的事失败（{chat}）: {exc}")
             return 1
-        before_ids = {lp["id"] for lp in self._state["loops"]}
-        added, changed = loops.apply(self._state["loops"], data, batch, chat, at, self._today)
-        for lp in self._state["loops"]:
-            if lp["id"] not in before_ids:
-                self.log.info(f"memory_weight: 新的未了的事 [{lp['imp']}/{lp['care']}] {lp['what']}"
-                              + (f"（{lp['date']}）" if lp.get("date") else ""))
+        size = len(known)
+        _, changed = loops.apply(known, data, batch, chat, at, self._today)
+        if bridge and changed:
+            for lp in known[:size]:
+                if lp.get("_row_id") and lp.get("last_seen") == at:
+                    bridge.memory_store.ops.update_loop(lp)
+        for lp in known[size:]:
+            if bridge:
+                bridge.memory_store.ops.record_loop(
+                    platform="qq", chat=chat, scope=scope, person=lp["qq"], name=lp["name"], what=lp["what"],
+                    quote=lp["quote"], due=lp["date"], importance=lp["imp"], ts=lp["created"],
+                    meta={k: lp[k] for k in ("when", "kw", "care", "imp")},
+                )
+            else:
+                self._state["loops"].append(lp)
+            self.log.info(f"memory_weight: 新的未了的事 [{lp['imp']}/{lp['care']}] {lp['what']}"
+                          + (f"（{lp['date']}）" if lp.get("date") else ""))
         if changed:
             self.log.info(f"memory_weight: 未了的事有了下文 {changed} 件")
         return 1
@@ -1092,29 +1101,61 @@ class MemoryMind:
         if swapped:
             self.log.info("memory_weight: 人物画像换成印象：" + "、".join(names.get(q, q) for q in swapped))
 
-    def _current_items(self, section, chat, senders):
-        """A retired import cannot be offered again by a transitional plugin."""
+    def _current_items(self, section, chat, senders, *, event=None, now=None):
         items = [r for r in self._state[section] if r.get("chat") == chat and r.get("qq") in senders]
         bridge = parts.get("kaju_bridge")
-        if not items or not bridge:
+        if not bridge:
             return items
+        if event is not None:
+            ctx = bridge.query_context(event)
+            if ctx.platform != "qq" or ctx.chat_id != chat:
+                return []
+            scope = ctx.scope
+        else:
+            scope = bridge.qq_scope(chat)
+        if section == "loops":
+            return self._stored_loops(bridge.memory_store.ops, items, chat, scope, senders, now or time.time())
+        if not items:
+            return []
         with bridge.memory_store.db.readonly() as conn:
-            if section == "loops":
-                rows = conn.execute("""SELECT substr(id,6) FROM open_loops
-                    WHERE chat_id=? AND id LIKE 'loop:%' AND status<>'open'""", (chat,))
-            else:
-                rows = conn.execute("""SELECT substr(id,4) FROM memories WHERE platform='qq'
-                    AND chat_id=? AND id LIKE 'ks:%' AND (status NOT IN ('active','faded') OR superseded_by<>'')""",
-                    (chat,))
+            rows = conn.execute("""SELECT substr(id,4) FROM memories WHERE platform='qq'
+                AND chat_id=? AND id LIKE 'ks:%' AND (privacy_scope<>? OR status NOT IN ('active','faded')
+                OR superseded_by<>'')""", (chat, scope))
             retired = {row[0] for row in rows}
         return [item for item in items if item["id"] not in retired]
+
+    def _stored_loops(self, ops, local, chat, scope, senders, now):
+        # Legacy JSON is a fallback, never a second copy of a new SQL item.
+        legacy = {item["id"]: item for item in local}
+        current = []
+        for row in ops.qq_loops(chat, scope, senders):
+            migrated = row["id"].startswith("loop:")
+            key = row["id"][5:] if migrated else row["id"][3:]
+            old = legacy.pop(key, {}) if migrated else {}
+            if row["status"] != "open" or old.get("removed") or old.get("status", "open") != "open":
+                continue
+            meta = row["meta"]
+            importance = row["importance"] if migrated else meta.get("imp", min(10, row["importance"] * 3))
+            item = {**old, **meta, "id": key, "_row_id": row["id"], "chat": chat, "qq": row["person_id"],
+                    "what": row["what"], "name": row["person_name"], "quote": row["quote"], "imp": importance,
+                    "status": "open", "created": row["created_at"], "date": row["due_date"]}
+            if loops.tidy([item], now, self._today(now), int(self._cfg("loops.stale_days", 7)),
+                          undated_days=float(self._cfg("loops.undated_days", 14))):
+                ops.update_loop(item)
+            else:
+                current.append(item)
+        for lp in legacy.values():
+            if not any(lp["qq"] == db["qq"] and lp["what"] == db["what"]
+                       and lp.get("date", "") == db["date"] for db in current):
+                current.append(lp)
+        return current
 
     def loops_for(self, event: Turn, now: float | None = None) -> list[dict]:
         now = now or time.time()
         text = (event.get_message_str() if hasattr(event, "get_message_str") else event.message_str) or ""
         sid, chat = str(event.get_sender_id() or ""), self._chat(event)
         return loops.pick(
-            self._current_items("loops", chat, {sid}), sid, chat, weigh.keywords(text),
+            self._current_items("loops", chat, {sid}, event=event, now=now), sid, chat, weigh.keywords(text),
             lambda lp: weigh.keywords(lp["what"]), now, self._today(now),
             max_n=int(self._cfg("loops.max_inject", 3)), near_days=int(self._cfg("loops.near_days", 2)),
             high=float(self._cfg("loops.high_priority", 15.0)), cooldown_h=float(self._cfg("loops.cooldown_hours", 6)),
@@ -1134,8 +1175,11 @@ class MemoryMind:
         for lp in items:
             lp["last_shown"] = now
             lp["shown"] = int(lp.get("shown", 0) or 0) + 1
+            if lp.get("_row_id"):
+                parts.get("kaju_bridge").memory_store.ops.update_loop(lp, shown=True)
         event.set_extra("memory_weight_loops", [lp["id"] for lp in items])
-        self._save()
+        if any(not lp.get("_row_id") for lp in items):
+            self._save()
         self.log.info(f"memory_weight: 给她看未了的事 {'；'.join(lp['what'] for lp in items)}")
 
     def _chat(self, event: Turn) -> str:
@@ -1145,7 +1189,7 @@ class MemoryMind:
         now = now or time.time()
         sid, chat = str(event.get_sender_id() or ""), self._chat(event)
         table = self._half_life()
-        items = [k for k in self._current_items("keepsakes", chat, {sid}) if self._active(k, now)]
+        items = [k for k in self._current_items("keepsakes", chat, {sid}, event=event) if self._active(k, now)]
         items.sort(key=lambda k: (-k["g"], -weigh.retention(k, now, table)))
         return items[: int(self._cfg("keepsake.max_inject", 4))]
 
@@ -1161,6 +1205,7 @@ class MemoryMind:
             lines.append(f"- {d.month}月{d.day}日：{k['memory']}（原话：「{k['quote']}」）")
         req.system_prompt = (req.system_prompt or "") + KEEP_NOTE.format(items="\n".join(lines))
         event.set_extra("memory_weight_keepsakes", [k["id"] for k in items])
+        event.set_extra("memory_weight_shown", {(k["chat"], k["qq"], k["memory"]) for k in items})
 
     def _resolve12(self, h12: str) -> str:
         matches = [h for h in self._docs if h.startswith(h12)]
@@ -1779,7 +1824,12 @@ class MemoryMind:
         yield event.plain_result(await self.memo.describe(event.unified_msg_origin))
 
     # ------------------------------------------------------------ admin
-    def report(self, what: str = "", now: float | None = None) -> str:
+    def _admin_loops(self, event):
+        if event is None or not parts.get("kaju_bridge"):
+            return self._state["loops"]
+        return self._current_items("loops", self._chat(event), {str(event.get_sender_id())}, event=event)
+
+    def report(self, what: str = "", now: float | None = None, *, event=None) -> str:
         now = now or time.time()
         table = self._half_life()
         fmt = lambda ts: dt.datetime.fromtimestamp(ts, self._tz).strftime("%m-%d")  # noqa: E731
@@ -1808,7 +1858,7 @@ class MemoryMind:
         if what == "未了":
             today = self._today(now)
             names = {"open": "", "done": "有结果了", "drop": "取消了", "stale": "过去了"}
-            rows = sorted((lp for lp in self._state["loops"] if not lp.get("removed")),
+            rows = sorted((lp for lp in self._admin_loops(event) if not lp.get("removed")),
                           key=lambda lp: (lp.get("status", "open") != "open", -loops.priority(lp, now, today)))
             lines = []
             for lp in rows[:20]:
@@ -1874,11 +1924,14 @@ class MemoryMind:
             yield event.plain_result(f"整理完了：{stats}")
             return
         if action == "删":
-            hit = [k for k in self._state["keepsakes"] + self._state["shelf"] + self._state["loops"]
+            hit = [k for k in self._state["keepsakes"] + self._state["shelf"] + self._admin_loops(event)
                    if arg.strip() and k["id"].startswith(arg.strip()) and not k.get("removed")]
             if len(hit) != 1:
                 yield event.plain_result("用法：/记忆轻重 删 编号（编号在 /记忆轻重 铭记、珍藏 或 未了 里，每条开头那 6 位）")
                 return
+            if hit[0].get("_row_id"):
+                hit[0].update(status="drop", closed=time.time())
+                parts.get("kaju_bridge").memory_store.ops.update_loop(hit[0])
             hit[0]["removed"] = True
             self._save()
             self.reindex()
@@ -1896,4 +1949,4 @@ class MemoryMind:
             res = await mx.admin_service.delete_admin(scope_key=self._scope(), action="restore", operation_id=arg.strip())
             yield event.plain_result(f"恢复结果：{json.dumps(res, ensure_ascii=False)[:300]}")
             return
-        yield event.plain_result(self.report(action))
+        yield event.plain_result(self.report(action, event=event))

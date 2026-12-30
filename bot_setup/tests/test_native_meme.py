@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from datetime import timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 HERE = Path(__file__).resolve().parent
@@ -16,11 +17,15 @@ sys.path[:0] = [str(HERE / "stubs"), str(HERE.parent / "plugins"), str(HERE.pare
 from astrbot.api.event import AstrMessageEvent, MessageChain  # noqa: E402
 from astrbot.api.message_components import Image  # noqa: E402
 from astrbot.api.provider import LLMResponse, ProviderRequest  # noqa: E402
+from astrbot.api.star import Context  # noqa: E402
+from kaju_astr.delivery import finish_delivery, observe_delivery  # noqa: E402
+from kaju_core import parts  # noqa: E402
 from kaju_core.life.diary import Diary  # noqa: E402
 from kaju_core.voice import brain, emoji, meme, replyer  # noqa: E402
 from kaju_core.voice.meme import MemeLibrary  # noqa: E402
 from kaju_life.main import KajuLife  # noqa: E402
 from kaju_style.main import KajuStyle  # noqa: E402
+from smart_chime_in.main import SmartChimeIn  # noqa: E402
 
 
 class NativeMemeTests(unittest.IsolatedAsyncioTestCase):
@@ -101,6 +106,9 @@ class NativeMemeTests(unittest.IsolatedAsyncioTestCase):
         async def pick():
             event = AstrMessageEvent(sender="guest")
             await self.style._pick_emoji(event, "收到", plan, [])
+            event.set_result(MessageChain().message("收到"))
+            await self.style.add_at(event)
+            await self.style.confirm_sent(event)
             return event.get_extra("_ks_meme_label")
 
         self.lib.default_prob = 0
@@ -133,6 +141,7 @@ class NativeMemeTests(unittest.IsolatedAsyncioTestCase):
                 await self.style._rewrite_with_selection(event, resp, replyer.SelectionState(), [], 8)
                 self.assertEqual(resp.completion_text, "收到")
                 self.assertEqual(event.get_extra("_ks_meme_label"), expected)
+                self.style._finish_meme(event)
 
     async def test_comfort_and_skip(self):
         folder = self.lib.root / "packs" / "demo" / "memes" / "comfort"
@@ -187,7 +196,11 @@ class NativeMemeTests(unittest.IsolatedAsyncioTestCase):
             event = AstrMessageEvent(group=group)
             text = await self.style._pick_emoji(event, "ok", {"情绪": "开心又有点小得意"}, [])
             self.assertEqual(text, "ok")
-            return event.get_extra("_ks_meme_file")
+            selected = event.get_extra("_ks_meme_file")
+            event.set_result(MessageChain().message(text))
+            await self.style.add_at(event)
+            await self.style.confirm_sent(event)
+            return selected
 
         first = await pick("a")
         self.assertIsNotNone(first)
@@ -224,11 +237,78 @@ class NativeMemeTests(unittest.IsolatedAsyncioTestCase):
                     with patch.object(Image, "fromFileSystem", Image.fromFileSystem if attach else None):
                         await self.style.add_at(event)
                     self.assertEqual(rows, [])
+                    await self.style.confirm_sent(event)
                     await life.log_group_reply(event)
                     await life.log_group_reply(event)
                     chat = "groom" if group else "pme"
                     self.assertEqual([(r["c"], r["x"]) for r in rows],
                                      [(chat, "ok")] + ([(chat, "[表情包：happy]")] if attach else []))
+
+    def test_bridge_replacement_and_fallback(self):
+        bridge = SimpleNamespace(memes=MemeLibrary(self.lib.root))
+        with patch.object(parts, "get", return_value=bridge) as lookup:
+            self.assertIs(self.style._meme_lib(), bridge.memes)
+            lookup.assert_called_once_with("kaju_bridge")
+            bridge.memes = MemeLibrary(self.lib.root)
+            self.assertIs(self.style._meme_lib(), bridge.memes)
+        self.assertIs(self.style._meme_lib(), self.lib)
+
+    def test_reservations_only_commit_their_own_receipt(self):
+        first = self.lib.reserve_image("happy", "gtest", now=100)
+        self.assertIsNone(self.lib.reserve_image("happy", "gtest", now=101))
+        forced = self.lib.reserve_image("happy", "gtest", now=102, force=True)
+        self.assertNotEqual(first.image, forced.image)
+        first.finish(False)
+        self.assertIsNone(self.lib.reserve_image("happy", "gtest", now=103))
+        self.assertFalse(self.lib._recent)
+        forced.finish(True, now=110)
+        first.finish(True, now=113)
+        forced.finish(True, now=117)
+        self.assertEqual(list(self.lib._recent["gtest"]), [str(forced.image)])
+        self.assertIsNone(self.lib.reserve_image("happy", "gtest", now=154))
+        stale = self.lib.reserve_image("happy", "gtest", now=155)
+        self.assertEqual(stale.image, first.image)
+        fresh = self.lib.reserve_image("happy", "gtest", now=216)
+        stale.finish(True, now=217)
+        fresh.finish(False)
+        self.assertIsNotNone(self.lib.reserve_image("happy", "gtest", now=218))
+
+    async def test_cancel_or_partial_delivery_releases_pending_image(self):
+        plugin = SmartChimeIn(Context())
+        for mode in ("hush", "obsolete", "missing", "partial", "stopped", "confirmed"):
+            with self.subTest(mode=mode):
+                event = AstrMessageEvent(group="room")
+                event.set_extra("_chime_in", True)
+                await self.style._pick_emoji(event, "ok", {"建议配图": "happy"}, [])
+                self.assertTrue(event.get_extra("_ks_meme_file"))
+                event.set_result(MessageChain().message("ok"))
+                if mode == "hush":
+                    self.style._hush(event, LLMResponse("ok"))
+                elif mode == "obsolete":
+                    event.set_extra("_chime_obsolete", lambda: True)
+                    await plugin.mark_reply_start(event)
+                else:
+                    if mode != "missing":
+                        await self.style.add_at(event)
+                    if mode == "stopped":
+                        event.stop_event()
+                    if mode in ("partial", "confirmed"):
+                        chain = event.get_result().chain
+                        event.send = AsyncMock(side_effect=[None, OSError() if mode == "partial" else None])
+                        observe_delivery(event)
+                        await event.send(MessageChain(chain[:1]))
+                        if mode == "partial":
+                            with self.assertRaises(OSError):
+                                await event.send(MessageChain(chain[1:]))
+                        else:
+                            await event.send(MessageChain(chain[1:]))
+                        self.assertEqual(finish_delivery(event), "ok")
+                    await self.style.confirm_sent(event)
+                    await self.style.confirm_sent(event)
+                    self.assertEqual(bool(event.get_extra("_ks_meme_label")), mode == "confirmed")
+                self.assertFalse(self.lib._pending)
+                self.assertEqual(bool(self.lib._last_sent), mode == "confirmed")
+                self.assertEqual(len(self.lib._recent.get("groom", [])), int(mode == "confirmed"))
 
     async def test_skip_unavailable_categories_and_fallback_replies(self):
         for flag in ("_ks_guard_rejected", "kaju_style_busy"):
@@ -256,6 +336,7 @@ class NativeMemeTests(unittest.IsolatedAsyncioTestCase):
             await self.style.add_at(event)
             images = [part for part in event.get_result().chain if isinstance(part, Image)]
             self.assertEqual([Path(img.path).parent.name for img in images], [expected])
+            await self.style.confirm_sent(event)
             diary = Mock()
             Diary.log_reply(diary, event, text)
             self.assertEqual([c.args[0]["x"] for c in diary._append_log.call_args_list],

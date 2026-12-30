@@ -48,6 +48,22 @@ def make_job_id(kind: str, chat: str, turn_or_reply: str, action_keys: Iterable[
 class FollowThroughLedger:
     """Atomic JSON-backed job ledger with idempotent claiming and crash reconciliation."""
 
+    _owners: dict[Path, FollowThroughLedger] = {}
+    _owners_lock = threading.Lock()
+
+    @classmethod
+    def for_process(cls, path: str | os.PathLike[str] | None) -> FollowThroughLedger:
+        """Only the first executor for this path can recover jobs from a previous process."""
+        if not path:
+            return cls()
+        key = Path(path).resolve()
+        with cls._owners_lock:
+            if key not in cls._owners:
+                owner = cls(key)
+                owner._recover_interrupted()
+                cls._owners[key] = owner
+            return cls._owners[key]
+
     def __init__(self, path: str | os.PathLike[str] | None = None, max_records: int = MAX_RECORDS):
         self.path = Path(path) if path else None
         self.max_records = max(1, int(max_records))
@@ -55,43 +71,30 @@ class FollowThroughLedger:
         self._jobs: list[dict] = []
         self._by_id: dict[str, dict] = {}
         self.reconciled: list[str] = []
-        self._load_and_reconcile()
-
-    def _load_and_reconcile(self, now: float | None = None) -> None:
-        now = time.time() if now is None else float(now)
         if self.path is None:
             return
         data = store.read_json(self.path, {"version": 1, "jobs": []})
         raw_jobs = data.get("jobs") if isinstance(data, dict) else []
         if not isinstance(raw_jobs, list):
             raw_jobs = []
-        jobs: list[dict] = []
-        by_id: dict[str, dict] = {}
-        changed = False
-        reconciled: list[str] = []
         for item in raw_jobs:
             if not isinstance(item, dict) or not item.get("job_id"):
                 continue
-            rec = dict(item)
+            jid = str(item["job_id"])
+            self._by_id.pop(jid, None)
+            self._by_id[jid] = item
+        self._jobs = list(self._by_id.values())
+
+    def _recover_interrupted(self) -> None:
+        now = round(time.time(), 3)
+        for rec in self._jobs:
             if rec.get("status") == STATUS_RUNNING:
                 rec["status"] = STATUS_UNCERTAIN_TIMEOUT if rec.get("has_side_effect") else STATUS_FAILED_CLEAN
                 rec["error"] = str(rec.get("error") or "interrupted_while_running")
-                rec["updated_at"] = round(now, 3)
-                changed = True
-                reconciled.append(str(rec["job_id"]))
-            jid = str(rec["job_id"])
-            if jid in by_id:
-                jobs = [x for x in jobs if x.get("job_id") != jid]
-            jobs.append(rec)
-            by_id[jid] = rec
-        if len(jobs) > self.max_records:
-            jobs = jobs[-self.max_records:]
-            by_id = {str(x["job_id"]): x for x in jobs}
-            changed = True
-        self._jobs = jobs
-        self._by_id = by_id
-        self.reconciled = reconciled
-        if changed:
+                rec["updated_at"] = now
+                self.reconciled.append(str(rec["job_id"]))
+        if self.reconciled or len(self._jobs) > self.max_records:
+            self._trim_locked()
             self._save_locked()
 
     def _save_locked(self) -> None:

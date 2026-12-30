@@ -170,8 +170,9 @@ def load_sent(folder: str, days: int = 14) -> dict[str, list[str]]:
                         r = json.loads(line)
                     except ValueError:
                         continue
-                    if r.get("umo") and (r.get("final") or "").strip():
-                        out.setdefault(r["umo"], []).append(MEME_TAG.sub("", r["final"]).strip())
+                    text = clean_reply(r.get("sent", r.get("final")))
+                    if r.get("umo") and text:
+                        out.setdefault(r["umo"], []).append(text)
         except OSError:
             continue
     return {k: v[-WINDOW:] for k, v in out.items()}

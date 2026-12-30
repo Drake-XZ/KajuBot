@@ -38,7 +38,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
 import kaju_core
-kaju_core.fresh("infra", "learn")  # 热重载这个插件时，重新部署过的 kaju_core.learn 也跟着换新
+kaju_core.fresh("learn")  # 热重载这个插件时，重新部署过的 kaju_core.learn 也跟着换新
 from kaju_core.learn.mind import *  # noqa: E402,F401,F403 — 老名字（常量、函数）：测试和别处还从这里拿
 from kaju_core.learn.mind import PLUGIN_NAME, LearnMind  # noqa: E402
 from kaju_astr import AstrBody, plugin_log  # noqa: E402

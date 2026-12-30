@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import time
@@ -134,6 +135,17 @@ class RawEventRepo:
                 (_jdump(ids),),
             ).fetchall()
         return [self._row(r) for r in rows]
+
+    def captured_qq(self, chat: str, scope: str, messages: list[dict]) -> bool:
+        mids = {r.get("mid") for r in messages}
+        if not mids or not all(mids):
+            return False
+        keys = [f"in:qq:{chat}:{mid}" for mid in mids]
+        with self.db.readonly() as conn:
+            count = conn.execute("""
+                SELECT COUNT(*) FROM raw_messages WHERE platform='qq' AND chat_id=? AND scope=? AND role='user'
+                  AND source_key IN (SELECT value FROM json_each(?))""", (chat, scope, _jdump(keys))).fetchone()[0]
+        return count == len(keys)
 
     def recent_chat(self, chat_id: str, limit: int = 50) -> list[dict]:
         with self.db.readonly() as conn:
@@ -1066,6 +1078,51 @@ class OpsRepo:
 
     def __init__(self, db: MemoryDB):
         self.db = db
+
+    def record_loop(self, *, platform: str, chat: str, scope: str, person: str, name: str,
+                    what: str, quote: str, due: str, importance: int, ts: float, meta: dict) -> str:
+        """Both extractors share the same identity. Replays cannot reset a reminder or reopen it."""
+        key = f"{platform}:{scope}:{chat}:{person}:{what}:{due}"
+        lid = "lp_" + hashlib.sha1(key.encode()).hexdigest()[:14]
+        with self.db.transaction() as conn:
+            existing = conn.execute("""
+                SELECT id FROM open_loops WHERE chat_id=? AND privacy_scope=? AND person_id=?
+                  AND coalesce(json_extract(meta_json,'$.platform'),'qq')=?
+                  AND (id=? OR (status='open' AND what=? AND (due_date=? OR due_date='' OR ?='')))
+                LIMIT 1""", (chat, scope, person, platform, lid, what, due, due)).fetchone()
+            if existing:
+                return existing[0]
+            return self.upsert_loop(
+                loop_id=lid, chat_id=chat, privacy_scope=scope, person_id=person, person_name=name,
+                what=what, quote=quote, due_date=due, importance=importance, created_at=ts,
+                meta={**meta, "platform": platform},
+            )
+
+    def qq_loops(self, chat: str, scope: str, senders) -> list[dict]:
+        """Scope by real chat and speaker before exposing any reminder to the legacy hooks."""
+        with self.db.readonly() as conn:
+            rows = conn.execute("""
+                SELECT * FROM open_loops WHERE chat_id=? AND privacy_scope=?
+                  AND person_id IN (SELECT value FROM json_each(?))
+                  AND coalesce(json_extract(meta_json,'$.platform'),'qq')='qq'
+                  AND (id GLOB 'loop:*' OR (id GLOB 'lp_*' AND status='open'))
+                """, (chat, scope, _jdump(list(senders))))
+            return [{**row, "meta": _jload(row["meta_json"], {})} for row in rows]
+
+    def update_loop(self, item: dict, *, shown: bool = False) -> None:
+        with self.db.transaction() as conn:
+            if shown:
+                conn.execute("""
+                    UPDATE open_loops SET meta_json=json_set(meta_json,
+                        '$.shown',coalesce(json_extract(meta_json,'$.shown'),0)+1,'$.last_shown',?)
+                    WHERE id=? AND status='open'""", (item["last_shown"], item["_row_id"]))
+                return
+            fields = {k: item[k] for k in ("closed", "last_seen", "history") if k in item}
+            conn.execute("""
+                UPDATE open_loops SET status=?, result=?, due_date=?, updated_at=?, meta_json=json_patch(meta_json,?)
+                WHERE id=? AND status='open'""",
+                (item["status"], item.get("result", ""), item.get("date", ""), time.time(),
+                 _jdump(fields), item["_row_id"]))
 
     def upsert_loop(
         self,

@@ -44,6 +44,7 @@ class ConversationPlan:
     emotion: str = ""
     at_names: list[str] = field(default_factory=list)
     meme_category: str = ""
+    meme_suggestion: str = ""
 
     def to_legacy_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -59,6 +60,8 @@ class ConversationPlan:
             out["@"] = list(self.at_names)
         if self.meme_category:
             out["表情包"] = self.meme_category
+        if self.meme_suggestion:
+            out["建议配图"] = self.meme_suggestion
         return out
 
     @classmethod
@@ -73,6 +76,7 @@ class ConversationPlan:
             emotion=str(data.get("情绪") or ""),
             at_names=[str(x) for x in (data.get("@") or [])],
             meme_category=str(data.get("表情包") or ""),
+            meme_suggestion=str(data.get("建议配图") or ""),
         )
 
 

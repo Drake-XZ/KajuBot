@@ -1,11 +1,13 @@
 """P3 & P3b regression tests: voice pipeline simplification, 4-part prompts, prefix cache, bridge & compat."""
 
+import asyncio
 import datetime as dt
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -16,7 +18,8 @@ for _p in (SETUP, SETUP / "plugins", HERE / "stubs"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from astrbot.api.event import AstrMessageEvent  # noqa: E402
+from astrbot.api.event import AstrMessageEvent, MessageChain  # noqa: E402
+from astrbot.api.message_components import Plain, Record, Reply  # noqa: E402
 from astrbot.api.provider import LLMResponse, ProviderRequest  # noqa: E402
 from astrbot.api.star import Context  # noqa: E402
 from group_peek.main import GroupPeek  # noqa: E402
@@ -31,6 +34,9 @@ from kaju_core.conversation import (  # noqa: E402
     TurnContext,
 )
 from kaju_core.heart.mind import HeartMind  # noqa: E402
+from kaju_core.mem import UnifiedMemoryStore  # noqa: E402
+from kaju_core.mem.extractor import BatchExtractor  # noqa: E402
+from kaju_core.mem.migrate import _mark_imported_prefix  # noqa: E402
 from kaju_core.memory.mind import MemoryMind  # noqa: E402
 from kaju_core.voice import brain, gate, guard, meme, prompts  # noqa: E402
 from kaju_core.voice.mind import StyleMind  # noqa: E402
@@ -42,7 +48,7 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self.addCleanup(self._tmp.cleanup)
-        self._env = patch.dict(os.environ, {"STUB_DATA": str(self.tmp), "KAJU_OWNER_QQ": "111111111"})
+        self._env = patch.dict(os.environ, {"STUB_DATA": str(self.tmp), "KAJU_DATA": "", "KAJU_OWNER_QQ": "111111111"})
         self._env.start()
         self.addCleanup(self._env.stop)
 
@@ -312,6 +318,183 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res2.path, "direct_escalated")
         brain_fn.assert_awaited_once()
 
+    async def test_offline_meme_suggestion_roundtrip_and_frequency(self):
+        turn = TurnContext("qq", "p7", "qq:FriendMessage:7", "7", "甲", "甲", "晚安", True, False)
+        image = self.tmp / "packs/demo/memes/goodnight/moon.png"
+        image.parent.mkdir(parents=True)
+        image.touch()
+        lib = meme.MemeLibrary(self.tmp, default_prob=0, cooldown_seconds=0)
+        for suggestion, explicit, probability, expected in (
+            ("goodnight", "", 0, ""), ("goodnight", "", 1, "goodnight"),
+            ("无", "", 1, ""), ("无", "goodnight", 0, "goodnight"),
+        ):
+            with self.subTest(suggestion=suggestion, explicit=explicit, probability=probability):
+                lib.default_prob = probability
+                plan = ConversationPlan.from_legacy_dict({"局面": "晚安", "要表达的": ["道晚安"],
+                                                          "建议配图": suggestion, "表情包": explicit})
+                legacy = plan.to_legacy_dict()
+                self.assertEqual(legacy["建议配图"], suggestion)
+                self.assertEqual(legacy.get("表情包", ""), explicit)
+                orch = ConversationOrchestrator(body=SimpleNamespace(), brain_fn=AsyncMock(return_value=plan),
+                                                replyer_fn=AsyncMock(return_value="好梦呀"), meme_lib=lib)
+                result = await orch.handle_turn(turn)
+                self.assertTrue(result.sent)
+                self.assertEqual(result.meme_category, expected)
+                self.assertEqual(result.meme_file, str(image) if expected else "")
+
+    def _offline_bridge(self, filename="bridge.db"):
+        bridge = KajuBridge(Context(), {
+            "memory_db_path": str(self.tmp / filename),
+            "meme_dir": str(self.tmp / "empty_memes"),
+            "enable_background_extract": False,
+        })
+        self.addAsyncCleanup(bridge.terminate)
+        bridge.container.retriever.embed = None
+        return bridge
+
+    async def test_segment_receipts_drive_raw_capture_and_recall_credit(self):
+        bridge = self._offline_bridge()
+        store = bridge.container.memory_store
+        for i, (effects, delivered) in enumerate((
+            ([None, None], ["orchard", "lantern"]),
+            ([None, OSError()], ["orchard"]),
+            ([None, asyncio.CancelledError()], ["orchard"]),
+            ([OSError()], []),
+            ([asyncio.CancelledError()], []),
+        )):
+            with self.subTest(case=i):
+                event = AstrMessageEvent(sender="7", group="1", text="说了什么")
+                event.message_obj.message_id = str(i)
+                before = store.raw.count()
+                await bridge.capture_incoming(event)
+                replay = AstrMessageEvent(sender="7", group="1", text=event.message_str)
+                replay.message_obj.message_id = event.message_obj.message_id
+                await bridge.capture_incoming(replay)
+                self.assertEqual(replay.get_extra("kaju_raw_id"), event.get_extra("kaju_raw_id"))
+                await bridge.capture_reply(event, LLMResponse("draft"))
+                self.assertEqual(store.raw.count(), before + 1)
+                ids = {word: f"{i}:{word}" for word in ("orchard", "lantern")}
+                for word, mid in ids.items():
+                    store.memories.upsert(mem_id=mid, kind="summary", chat_id="g1",
+                                          privacy_scope="group", content=word)
+                event.set_extra("kaju_mem_hits", list(ids.values()))
+                event.set_result(MessageChain(list(ids)))
+                send = event.send = AsyncMock(side_effect=effects)
+                await bridge.track_delivery(event)
+                await bridge.track_delivery(event)
+                for word, effect in zip(ids, effects):
+                    segment = MessageChain([Plain(word)])
+                    if effect is None:
+                        await event.send(segment)
+                    else:
+                        with self.assertRaises(type(effect)):
+                            await event.send(segment)
+                await bridge.credit_recalled(event)
+                await bridge.credit_recalled(event)
+                self.assertIs(event.send, send)
+                self.assertEqual(send.await_count, len(effects))
+                self.assertEqual(event.get_extra("kaju_sent_text"), "\n".join(delivered))
+                rows = store.raw.since_id(event.get_extra("kaju_raw_id"))
+                expected = [("assistant", "\n".join(delivered))] if delivered else []
+                self.assertEqual([(r["role"], r["content"]) for r in rows], expected)
+                for word, mid in ids.items():
+                    self.assertEqual(store.memories.get(mid)["uses"], int(word in delivered))
+
+    async def test_cancelled_turn_does_not_capture_candidate(self):
+        bridge = self._offline_bridge()
+        store = bridge.container.memory_store
+        for reason in ("stopped", "undone", "unsent"):
+            event = AstrMessageEvent(text="问候")
+            await bridge.capture_incoming(event)
+            await bridge.capture_reply(event, LLMResponse("draft"))
+            event.set_result(MessageChain(["unsent"]))
+            if reason == "stopped":
+                event.stop_event()
+            elif reason == "undone":
+                event.set_extra("_chime_undone", True)
+            await bridge.track_delivery(event)
+            await bridge.credit_recalled(event)
+        self.assertEqual([r["role"] for r in store.raw.since_id(0)], ["user"] * 3)
+
+    async def test_forwarded_replies_keep_only_own_unquoted_text(self):
+        class Node(SimpleNamespace):
+            pass
+
+        bridge = self._offline_bridge()
+        event = AstrMessageEvent(sender="7", group="1", text="问题")
+        await bridge.capture_incoming(event)
+        await bridge.capture_reply(event, LLMResponse("draft"))
+        quote = Reply(sender_id="7")
+        quote.text = "引用"
+        chain = MessageChain([
+            Node(uin="7", content=[Plain("他人的原话")]),
+            Node(uin=event.get_self_id(), content=[quote, Plain("实际回复")]),
+        ])
+        await bridge.track_delivery(event)
+        await event.send(chain)
+        await bridge.credit_recalled(event)
+        rows = bridge.container.memory_store.raw.since_id(0)
+        self.assertEqual([r["content"] for r in rows], ["问题", "实际回复"])
+
+    async def test_voice_caption_once_per_event_without_message_id(self):
+        bridge = self._offline_bridge()
+        for with_plain in (False, True):
+            event = AstrMessageEvent(text="再说一次")
+            await bridge.capture_incoming(event)
+            await bridge.capture_incoming(event)
+            voice = Record()
+            voice.text = "明天见"
+            await bridge.capture_reply(event, LLMResponse("draft"))
+            await bridge.track_delivery(event)
+            await event.send(MessageChain([voice]))
+            if with_plain:
+                await event.send(MessageChain([Plain(voice.text)]))
+            await bridge.credit_recalled(event)
+            await bridge.credit_recalled(event)
+        rows = bridge.container.memory_store.raw.since_id(0)
+        self.assertEqual([r["content"] for r in rows], ["再说一次", "明天见"] * 2)
+
+    async def test_migration_skips_only_a_contiguous_imported_prefix(self):
+        store = self._offline_bridge().container.memory_store
+        task = BatchExtractor.TASK_MAIN
+        for key in ("mx:old", "life:old", "in:qq:g1:current", "life:later"):
+            store.raw.append(chat_id="g1", scope="group", content=key, ts=1, source_key=key)
+        _mark_imported_prefix(store)
+        boundary, _ = store.ops.get_watermark(task)
+        self.assertEqual([r["content"] for r in store.raw.since_id(boundary)], ["in:qq:g1:current", "life:later"])
+        cursor = {"pending_ids": [1]}
+        store.ops.set_watermark(task, 0, cursor)
+        _mark_imported_prefix(store)
+        self.assertEqual(store.ops.get_watermark(task), (0, cursor))
+
+    async def test_restart_preserves_live_messages_without_source_keys(self):
+        with closing(UnifiedMemoryStore(self.tmp / "bridge.db")) as store:
+            store.memories.upsert(mem_id="existing", kind="summary", chat_id="g1",
+                                  privacy_scope="group", content="existing")
+            for key in (None, "life:later"):
+                store.raw.append(chat_id="g1", scope="group", content=key or "live", ts=1, source_key=key)
+            _mark_imported_prefix(store)
+        bridge = self._offline_bridge()
+        store = bridge.container.memory_store
+        self.assertEqual(store.ops.get_watermark(BatchExtractor.TASK_MAIN), (0, {}))
+        with patch("kaju_core.mem.extractor.generate_slot", new=AsyncMock(return_value='{"importance":0}')) as slot:
+            result = await bridge.run_maintenance_once()
+        self.assertEqual(result["extracted"]["processed"], 2)
+        self.assertIn('"live"', slot.await_args.args[2])
+
+    async def test_extraction_error_does_not_prevent_vector_backfill(self):
+        bridge = self._offline_bridge()
+        store = bridge.container.memory_store
+        store.memories.upsert(mem_id="orphan", kind="summary", chat_id="g1", privacy_scope="group", content="index me")
+        embed = SimpleNamespace(model="stub", embed_many=AsyncMock(return_value=[[1.0, 0.0]]))
+        bridge.container.retriever.embed = embed
+        with (patch("kaju.main.BatchExtractor.run_once", side_effect=RuntimeError("offline")),
+              patch.object(bridge.body.log, "warning")):
+            result = await bridge.run_maintenance_once()
+        self.assertEqual(result["extracted"], {"error": "RuntimeError"})
+        self.assertEqual(result["indexed"]["memory"], 1)
+        self.assertEqual(store.index.vector_count(), 1)
+
     async def test_compat_registry_and_single_bridge_plugin(self):
         logs = []
         log = SimpleNamespace(warning=logs.append, info=logs.append)
@@ -323,31 +506,14 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(status["broken_patch"]["degraded"])
         self.assertTrue(any("契约自检失败" in m for m in logs))
 
-        bridge = KajuBridge(
-            Context(),
-            {
-                "memory_db_path": str(self.tmp / "bridge_mem.db"),
-                "ledger_path": str(self.tmp / "bridge_jobs.json"),
-                "meme_dir": str(self.tmp / "empty_memes"),
-                "enable_background_extract": False,
-            },
-        )
-        try:
-            ev = AstrMessageEvent(sender="111111111", text="/佳树健康", admin=True)
-            out = [x async for x in bridge.cmd_health(ev)]
-            self.assertIn("kaju_mem.db: OK", str(out[0]))
-            self.assertIn("旧版 memorix: 已退役", str(out[0]))
-        finally:
-            await bridge.terminate()
+        bridge = self._offline_bridge()
+        ev = AstrMessageEvent(sender="111111111", text="/佳树健康", admin=True)
+        out = [x async for x in bridge.cmd_health(ev)]
+        self.assertIn("kaju_mem.db: OK", str(out[0]))
+        self.assertIn("旧版 memorix: 已退役", str(out[0]))
 
     async def test_retired_imports_do_not_reappear_through_legacy_hooks(self):
-        bridge = KajuBridge(Context(), {
-            "memory_db_path": str(self.tmp / "legacy.db"),
-            "ledger_path": str(self.tmp / "jobs.json"),
-            "meme_dir": str(self.tmp / "empty"),
-            "enable_background_extract": False,
-        })
-        self.addAsyncCleanup(bridge.terminate)
+        bridge = self._offline_bridge()
         store = bridge.container.memory_store
         ev = AstrMessageEvent(sender="7", group="1", text="聚会")
         mind = object.__new__(MemoryMind)
@@ -372,7 +538,7 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
             ctx,
             {
                 "memory_db_path": str(db_path),
-                "ledger_path": str(self.tmp / "cutover_jobs.json"),
+
                 "meme_dir": str(self.tmp / "empty_memes"),
                 "enable_background_extract": False,
             },
@@ -451,11 +617,15 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(req_skip.extra_user_content_parts, [])
             ctx.stars = []
 
-            # 4. Raw capture + watermark seeding on migrated DB
+            # A model result is not a delivery. Startup must not skip live rows.
             await bridge.capture_reply(owner_ev, LLMResponse("记好啦兄长大人"))
-            self.assertEqual(bridge.container.memory_store.raw.count(), 2)
-            bridge._seed_extract_watermark()
-            self.assertEqual(bridge.container.memory_store.ops.get_watermark("batch_extract")[0], 2)
+            self.assertEqual(store.raw.count(), 1)
+            owner_ev.set_result(SimpleNamespace(chain=["final text"]))
+            await bridge.credit_recalled(owner_ev)
+            await bridge.credit_recalled(owner_ev)
+            self.assertEqual(store.raw.count(), 2)
+            self.assertEqual(store.raw.since_id(1)[0]["content"], "final text")
+            self.assertEqual(store.ops.get_watermark("batch_extract")[0], 0)
 
             reminder = AstrMessageEvent(sender=owner_ev.get_sender_id(), text="明天提醒我交电费")
             await bridge.capture_incoming(reminder)

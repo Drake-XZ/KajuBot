@@ -1138,22 +1138,12 @@ class HeartMind:
     def _in(self, key: str, default):
         return self._sec("inner", key, default)
 
-    def _memorix(self):
-        for s in self.body.stars() or []:
-            if (
-                getattr(s, "name", "") == MEMORIX
-                and getattr(s, "star_cls", None) is not None
-                and getattr(s, "activated", True)
-            ):
-                return s.star_cls
-        return None
-
     def _memorix_place(self, event: Turn) -> dict:
         """这一轮属于 memorix 的哪个会话、哪个记忆范围（和 memorix 自己的聊天总结放在一起）。"""
         umo = str(event.unified_msg_origin or "")
         session = str(getattr(getattr(event, "message_obj", None), "session_id", "") or "") or umo.split(":")[-1]
         scope = ""
-        mx = self._memorix()
+        mx = parts.active_plugin(self.body, MEMORIX)
         if mx is not None and hasattr(mx, "_resolve_scope"):
             try:
                 scope = str(mx._resolve_scope(event) or "")
@@ -1372,7 +1362,7 @@ class HeartMind:
     def _memorix_ready(self) -> bool:
         if self._kaju_bridge() is not None:
             return True
-        mx = self._memorix()
+        mx = parts.active_plugin(self.body, MEMORIX)
         return getattr(mx, "ingest_service", None) is not None if mx is not None else False
 
     def _apply_ingest_result(self, entry: dict, status: str, hash_id: str, reason: str, now: float) -> None:
@@ -1418,7 +1408,7 @@ class HeartMind:
             except Exception as exc:  # noqa: BLE001
                 self.log.warning(f"kaju_heart: 心里话存进 kaju_mem 失败: {exc}")
                 return ("transient_error", "", f"{type(exc).__name__}: {exc}"[:200])
-        mx = self._memorix()
+        mx = parts.active_plugin(self.body, MEMORIX)
         svc = getattr(mx, "ingest_service", None) if mx is not None else None
         if svc is None:
             self.log.info("kaju_heart: 统一记忆桥接与 memorix 均未加载，心里话先留在这里，下次再存")

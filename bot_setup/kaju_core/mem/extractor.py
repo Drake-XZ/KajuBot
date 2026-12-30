@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from collections import defaultdict
 from typing import Any
@@ -59,38 +60,80 @@ class BatchExtractor:
         stats = {"processed": 0, "memories": 0, "keepsakes": 0, "loops": 0, "knowledge": 0}
         last_id, cursor = self.store.ops.get_watermark(self.TASK_MAIN)
         rows = self.store.raw.by_ids(cursor.get("pending_ids", [])) + self.store.raw.since_id(last_id, limit=max_messages)
+        # Failed segments end at a specific raw ID. Fresh messages, even in the same
+        # chat, must not be folded into a poisoned segment during its cooldown.
+        previous = cursor.get("retries", {})
         by_chat = defaultdict(list)
+        segments = []
         for r in rows:
-            by_chat[r["platform"], r["chat_id"], r["scope"]].append(r)
+            key = r["platform"], r["chat_id"], r["scope"]
+            by_chat[key].append(r)
+            if str(r["id"]) in previous:
+                segments.append(by_chat.pop(key))
+        segments.extend(by_chat.values())
 
         ready = []
         pending = []
-        for (platform, chat_id, scope), seg in by_chat.items():
-            idle = seg[-1]["id"] <= last_id and time.time() - seg[-1]["ts"] >= 300
-            if len(seg) < min_segment_messages and not idle:
+        retries = {}
+
+        def retry(seg):
+            key = str(seg[-1]["id"])
+            attempts = min(8, previous.get(key, {}).get("attempts", 0) + 1)
+            delay = min(86400, 3600 * 2 ** (attempts - 3)) if attempts >= 3 else 0
+            retries[key] = {"attempts": attempts, "after": time.time() + delay}
+            pending.extend(r["id"] for r in seg)
+
+        retry_budget = max_messages
+        for seg in segments:
+            end = str(seg[-1]["id"])
+            backoff = previous.get(end)
+            if backoff:
+                if retry_budget <= 0 or backoff["after"] > time.time():
+                    retries[end] = backoff
+                    pending.extend(r["id"] for r in seg)
+                    continue
+                retry_budget -= len(seg)
+            elif len(seg) < min_segment_messages and (seg[-1]["id"] > last_id or time.time() - seg[-1]["ts"] < 300):
                 pending.extend(r["id"] for r in seg)
                 continue
+            platform, chat_id, scope = seg[0]["platform"], seg[0]["chat_id"], seg[0]["scope"]
             prompt = f"会话: {chat_id} (隐私作用域: {scope})\n聊天记录:\n{_format_segment(seg)}"
-            raw = await generate_slot(
-                self.body, "memory", prompt, EXTRACTOR_SYSTEM, timeout=45.0,
-                validate=lambda s: isinstance(extract_json(s, dict), dict),
-            )
-            parsed = extract_json(raw, dict)
-            if not isinstance(parsed, dict):
-                pending.extend(r["id"] for r in seg)
+            try:
+                raw = await generate_slot(
+                    self.body, "memory", prompt, EXTRACTOR_SYSTEM, timeout=45.0,
+                    validate=lambda s: isinstance(extract_json(s, dict), dict),
+                )
+                parsed = extract_json(raw, dict)
+            except Exception:  # A provider failure affects only this segment. Cancellation propagates.
+                parsed = None
+            if not parsed:
+                retry(seg)
                 continue
             ready.append((chat_id, platform, scope, seg, parsed))
 
         # Track skipped rows independently of the scan position. Do not hold a DB lock during inference.
-        if rows and (ready or rows[-1]["id"] > last_id):
-            with self.store.db.transaction():
+        if rows and (ready or rows[-1]["id"] > last_id or retries != previous):
+            with self.store.db.transaction() as conn:
                 if self.store.ops.get_watermark(self.TASK_MAIN) != (last_id, cursor):
                     return stats
                 for chat_id, platform, scope, seg, parsed in ready:
-                    self._persist_segment(chat_id, platform, scope, seg, parsed, stats)
-                    stats["processed"] += len(seg)
+                    counts = stats.copy()
+                    conn.execute("SAVEPOINT segment")
+                    try:
+                        self._persist_segment(chat_id, platform, scope, seg, parsed, counts)
+                    except (ValueError, TypeError, OverflowError):
+                        conn.execute("ROLLBACK TO segment")
+                        retry(seg)
+                    else:
+                        stats = counts
+                        stats["processed"] += len(seg)
+                    finally:
+                        conn.execute("RELEASE segment")
+                next_cursor = {"pending_ids": sorted(pending)}
+                if retries:
+                    next_cursor["retries"] = retries
                 for task in (self.TASK_MAIN, self.TASK_KEEPSAKE, self.TASK_LOOP, self.TASK_KNOWLEDGE):
-                    self.store.ops.set_watermark(task, max(last_id, rows[-1]["id"]), {"pending_ids": pending})
+                    self.store.ops.set_watermark(task, max(last_id, rows[-1]["id"]), next_cursor)
         return stats
 
     def _persist_segment(
@@ -105,9 +148,18 @@ class BatchExtractor:
         now = time.time()
         event_ts = float(seg[-1]["ts"])
         evidence_ids = [int(r["id"]) for r in seg]
+        if any(isinstance(parsed.get(k), (dict, list)) for k in ("summary", "emotion", "importance", "emotion_strength")):
+            raise ValueError("invalid summary fields")
         importance = max(0, min(3, int(parsed.get("importance") or 0)))
         emotion = str(parsed.get("emotion") or "").strip()[:24]
-        emo_strength = max(0.0, min(1.0, float(parsed.get("emotion_strength") or 0.0)))
+        strength = float(parsed.get("emotion_strength") or 0.0)
+        if not math.isfinite(strength):
+            raise ValueError("non-finite emotion strength")
+        emo_strength = max(0.0, min(1.0, strength))
+        for key in ("person_facts", "keepsakes", "open_loops", "knowledge_items"):
+            items = parsed.get(key, [])
+            if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                raise ValueError(f"invalid {key}")
 
         summary = str(parsed.get("summary") or "").strip()
         if summary and importance > 0:
@@ -132,8 +184,6 @@ class BatchExtractor:
             stats["memories"] += 1
 
         for pf in parsed.get("person_facts") or []:
-            if not isinstance(pf, dict):
-                continue
             fact = str(pf.get("fact") or "").strip()
             if not fact or fact.startswith("【佳树心里】"):
                 continue
@@ -144,8 +194,6 @@ class BatchExtractor:
                 stats["memories"] += 1
 
         for ks in parsed.get("keepsakes") or []:
-            if not isinstance(ks, dict):
-                continue
             mem = str(ks.get("memory") or "").strip()
             quote = str(ks.get("quote") or "").strip()
             src = source_for(seg, str(ks.get("who") or "").strip(), quote=quote)
@@ -153,34 +201,23 @@ class BatchExtractor:
                 stats["keepsakes"] += 1
 
         for lp in parsed.get("open_loops") or []:
-            if not isinstance(lp, dict):
-                continue
             what = str(lp.get("what") or "").strip()
             src = source_for(seg, str(lp.get("who") or "").strip(), task=what, quote=str(lp.get("quote") or "").strip())
             if not what or not src:
                 continue
             due = due_date(src, str(lp.get("due_date") or ""))
-            key = f"{platform}:{scope}:{chat_id}:{src['sender_id']}:{what}:{due}"
-            lid = "lp_" + hashlib.sha1(key.encode()).hexdigest()[:14]
-            self.store.ops.upsert_loop(
-                loop_id=lid,
-                chat_id=chat_id,
-                privacy_scope=scope,
-                person_id=src["sender_id"],
-                person_name=src["sender_name"],
-                meta={"msg_ids": [src["id"]], "platform": platform},
-                quote=src["content"][:200],
-                what=what,
-                due_date=due,
-                importance=max(1, importance),
-                created_at=src["ts"],
-                updated_at=now,
+            self.store.ops.record_loop(
+                platform=platform, chat=chat_id, scope=scope, person=src["sender_id"], name=src["sender_name"],
+                what=what, quote=src["content"][:200], due=due, importance=max(1, importance),
+                ts=src["ts"], meta={"msg_ids": [src["id"]]},
             )
             stats["loops"] += 1
 
         for item in parsed.get("knowledge_items") or []:
-            if not isinstance(item, dict):
-                continue
+            facts = item.get("facts", [])
+            if not isinstance(facts, list) or any(not isinstance(fact, str) for fact in facts):
+                raise ValueError("invalid knowledge facts")
+            facts = [fact for fact in facts if fact]
             name = str(item.get("name") or "").strip()
             if not name:
                 continue
@@ -193,7 +230,7 @@ class BatchExtractor:
             if existing:
                 if existing["status"] != "active" or existing["merged_into"]:
                     continue
-                merged_facts = list(dict.fromkeys([*existing["facts"], *(str(x) for x in (item.get("facts") or []) if x)]))
+                merged_facts = list(dict.fromkeys([*existing["facts"], *facts]))
                 self.store.knowledge.upsert_card(
                     card_id=cid,
                     name=existing["name"],
@@ -220,7 +257,7 @@ class BatchExtractor:
                     name=name,
                     kind=str(item.get("kind") or ""),
                     what=str(item.get("what") or ""),
-                    facts=[str(x) for x in (item.get("facts") or []) if x],
+                    facts=facts,
                     privacy_scope=scope,
                     source_chats=[chat_id],
                     last_seen=now,

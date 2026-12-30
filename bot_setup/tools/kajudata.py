@@ -99,16 +99,12 @@ def _keeper_port() -> int:
 
 # 哪一块由哪些插件用（热重载那些插件，它们开头的 kaju_core.fresh / kaju_platforms.fresh 就会换上新的）
 AREA_PLUGINS = {
-    "senses": ["kaju_basics"],
     "heart": ["kaju_heart"],
-    "memory": ["memory_weight"],
+    "memory": ["memory_weight", "kaju"],
     "learn": ["kaju_learn", "kaju_style"],
     "life": ["kaju_life"],
-    "voice": ["kaju_style"],
-    "infra": ["kaju", "kaju_life", "kaju_learn", "kaju_style"],
+    "voice": ["kaju_style", "kaju"],
     "mem": ["kaju"],
-    "actions": ["kaju"],
-    "conversation": ["kaju"],
 }
 PLATFORM_PLUGINS = {"bili": ["kaju_basics", "kaju_dm"], "douyin": ["kaju_basics", "kaju_dm"],
                     "shared": ["kaju_basics", "kaju_dm"], "qq": ["kaju_heart"], "dm": ["kaju_dm"]}
@@ -117,7 +113,7 @@ LIBS = [("kaju_core", AREA_PLUGINS), ("kaju_astr", {}), ("kaju_platforms", PLATF
 
 
 def _core_changes(src: Path, dst: Path) -> tuple[set[str], list[str]]:
-    """(改了的块, 改了的顶层文件——只算已部署过的，新加的还没人 import，不用重启)：比源码和已部署的那份。"""
+    """Return changed packages and top-level files, including additions and deletions."""
     def files(root: Path) -> dict[str, bytes]:
         out = {}
         if root.exists():
@@ -128,12 +124,12 @@ def _core_changes(src: Path, dst: Path) -> tuple[set[str], list[str]]:
     a, b = files(src), files(dst)
     changed = {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)}
     areas = {k.split("/", 1)[0] for k in changed if "/" in k}
-    top = sorted(k for k in changed if "/" not in k and k in b)
+    top = sorted(k for k in changed if "/" not in k)
     return areas, top
 
 
-def deploy_core() -> list[str]:
-    """部署 kaju_core、kaju_astr、kaju_platforms，返回要热重载的插件（改了哪块就重载用它的插件）。"""
+def deploy_core() -> list[str] | None:
+    """Return affected plugins, or None when this update requires a full host restart."""
     plugins: set[str] = set()
     restart: list[str] = []
     said = []
@@ -142,27 +138,37 @@ def deploy_core() -> list[str]:
         if not src.exists():
             continue
         areas, top = _core_changes(src, dst)
-        if dst.exists():
-            shutil.rmtree(dst)
-        # copy（不是 copy2）：文件时间 = 部署时间，热重载时 fresh() 才知道这是新部署的
-        shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "_root.py"), copy_function=shutil.copy)
+        # Preserve unchanged packages' mtimes. fresh() uses them to detect a changed package.
+        for part in ([""] if top or not dst.exists() else sorted(areas)):
+            source, target = src / part, dst / part
+            if target.exists():
+                shutil.rmtree(target)
+            if source.is_dir():
+                shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__", "_root.py"),
+                                copy_function=shutil.copy)
         if name == "kaju_core":
-            (dst / "_root.py").write_text(f'ROOT = r"{KAJU}"\n', encoding="utf-8")
-        for a in areas:
-            if a in users:
+            root = dst / "_root.py"
+            value = f'ROOT = r"{KAJU}"\n'
+            if not root.is_file() or root.read_text(encoding="utf-8") != value:
+                top.append("_root.py")
+                root.write_text(value, encoding="utf-8")
+        for a in sorted(areas):
+            if a in users and (src / a / "__init__.py").is_file():
                 plugins.update(users[a])
-            elif not users:  # kaju_astr 没有块：子目录改了也算本身
+            else:  # 未明确支持热更新的模块（含账本、共享服务、宿主适配器）一律重启
                 top.append(a)
         restart += [f"{name}/{t}" for t in top]
-        said.append(f"{name}：{'、'.join(sorted(areas) + top) or '没改'}")
+        said.append(f"{name}：{'、'.join(sorted(areas.union(top))) or '没改'}")
     pth = SITE / "kaju_core.pth"
     if not pth.exists() or pth.read_text(encoding="utf-8").strip() != str(LIB):
         pth.write_text(str(LIB) + "\n", encoding="utf-8")
+        restart.append(pth.name)
     plugins_l = sorted(plugins)
     print(f"已部署到 {LIB}（数据根 {KAJU}）。改了——{'；'.join(said)}"
-          + (f"；--reload 会重载 {'、'.join(plugins_l)}" if plugins_l else ""))
+          + (f"；--reload 会重载 {'、'.join(plugins_l)}" if plugins_l and not restart else ""))
     if restart:
         print(f"  注意：{'、'.join(restart)} 改了，热重载换不了，要重启 AstrBot 才生效")
+        return None
     return plugins_l
 
 

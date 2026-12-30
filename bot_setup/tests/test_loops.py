@@ -24,7 +24,7 @@ os.environ["STUB_DATA"] = DATA
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
 from astrbot.api.provider import ProviderRequest  # noqa: E402
 from astrbot.api.star import Context  # noqa: E402
-from kaju_core.memory import loops, rater  # noqa: E402
+from kaju_core.memory import loops  # noqa: E402
 from memory_weight.main import MemoryWeight  # noqa: E402
 
 TZ = zoneinfo.ZoneInfo("Asia/Shanghai")
@@ -155,6 +155,55 @@ async def fake_loop_ask(system, prompt):
     return '{"new": [], "update": []}'
 
 
+async def check_shared_loops(mw):
+    from kaju.main import KajuBridge
+
+    bridge = KajuBridge(Context(), {"memory_db_path": os.path.join(DATA, "loops.db"),
+                                    "meme_dir": DATA, "enable_background_extract": False})
+    try:
+        import time
+        now = time.time()
+        chat = f"g{GROUP}"
+        store = bridge.container.memory_store
+        ev = AstrMessageEvent(sender=OWNER, group=GROUP, text="医院复查")
+        base = dict(chat_id=chat, person_id=OWNER, what="去医院复查", due_date=mw._today(now).isoformat(),
+                    importance=2, privacy_scope="group", created_at=now)
+        for key, extra in (("active", {}), ("person", {"person_id": "8"}), ("scope", {"privacy_scope": "private_other"}),
+                           ("chat", {"chat_id": "g2"}), ("platform", {"meta": {"platform": "other"}}),
+                           ("stale", {"created_at": now - 120 * DAY, "due_date": ""})):
+            store.ops.upsert_loop(loop_id="lp_" + key, **{**base, **extra})
+        expect("new SQL item visible once, scoped", [i["id"] for i in mw.loops_for(ev)], ["active"])
+        await mw.inject_loops(ev, ProviderRequest(system_prompt=""))
+        expect("show count persisted", mw.loops_for(ev)[0]["shown"], 1)
+        expect("SQL cooldown", mw.loops_for(AstrMessageEvent(sender=OWNER, group=GROUP, text="晚安")), [])
+        async def close(system, prompt):
+            return json.dumps({"update": [{"id": "active", "status": "done"}]})
+        mw._loop_ask = close
+        batch = [{"u": OWNER, "x": "佳树，复查完了", "n": "甲", "mid": "r7", "ts": now}]
+        await mw._loop_batch(chat, batch, [], now)
+        expect("SQL close", mw.loops_for(ev), [])
+        with store.db.readonly() as conn:
+            states = dict(conn.execute("SELECT id,status FROM open_loops"))
+        expect("SQL closure, stale, isolation", (states["lp_active"], states["lp_stale"], states["lp_person"]),
+               ("done", "stale", "open"))
+        bridge.container.extracts_messages = True
+        store.raw.append(chat_id=chat, scope="group", role="user", sender_id=OWNER, content=batch[0]["x"],
+                         source_key=f"in:qq:{chat}:r7", ts=now)
+        expect("captured batch skips duplicate model call", await mw._loop_batch(chat, batch, [], now), 0)
+        async def create(system, prompt):
+            return json.dumps({"new": [{"i": 1, "what": "医院复查", "kw": ["医院"]}]})
+        mw._loop_ask = create
+        batch[0].pop("mid")
+        expect("uncovered diary falls back", await mw._loop_batch(chat, batch, [], now), 1)
+        expect("one shared item", len(mw.loops_for(ev)), 1)
+        expect("no secondary copy", any(lp["chat"] == chat for lp in mw._state["loops"]), False)
+        store.ops.record_loop(platform="qq", chat=chat, scope="group", person=OWNER, name="甲",
+                              what="医院复查", quote="", due="", importance=2, ts=now, meta={})
+        expect("replay deduplicates", len(mw.loops_for(ev)), 1)
+    finally:
+        await bridge.terminate()
+
+
 async def main():
     mw = MemoryWeight(Context(), {"first_delay_seconds": 99999, "keepsake": {"enable": True}, "paragraph": {"enable": False},
                                   "loops": {"seed_days": 7}})
@@ -167,7 +216,7 @@ async def main():
     mw._ask = no_keep
 
     now = dt.datetime(2026, 11, 18, 12, 0, tzinfo=TZ).timestamp()
-    stats = await mw.tick(now)
+    await mw.tick(now)
     expect("seeded once", bool(mw._state.get("loops_seeded")), True)
     expect("group w/o her not sent to model", any("下周面试" in p for p in prompts), False)
     open_ = [lp for lp in mw._state["loops"] if lp["status"] == "open"]
@@ -220,6 +269,8 @@ async def main():
     n = len(prompts)
     await mw.tick(now + 7300)
     expect("same token no reseed", len(prompts), n)
+
+    await check_shared_loops(mw)
 
     # 关掉开关：不注入、不看
     mw.config["loops"]["enable"] = False

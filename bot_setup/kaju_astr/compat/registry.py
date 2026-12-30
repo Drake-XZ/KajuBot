@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib import import_module
 from typing import Callable
 
 
@@ -32,49 +33,24 @@ class CompatRegistry:
     def install_all(self) -> dict[str, dict[str, str | bool]]:
         results: dict[str, dict[str, str | bool]] = {}
         for name, p in self._patches.items():
+            ok = False
+            phase = "self_check"
             try:
-                contract_ok = bool(p.check_fn())
+                if p.check_fn():
+                    phase = "install"
+                    ok = bool(p.install_fn())
+                    err = "" if ok else "install_returned_false"
+                else:
+                    err = "contract_mismatch"
             except Exception as exc:  # noqa: BLE001
-                contract_ok = False
-                err = f"self_check_error:{type(exc).__name__}"
-            else:
-                err = "" if contract_ok else "contract_mismatch"
-
-            if not contract_ok:
-                results[name] = {
-                    "installed": False,
-                    "degraded": True,
-                    "reason": err,
-                    "target": p.target_symbol,
-                    "exit_condition": p.exit_condition,
-                }
-                if self.log:
-                    self.log.warning(
-                        f"kaju_astr.compat: 补丁 {name} ({p.target_symbol}) 契约自检失败（{err}），已降级跳过"
-                    )
-                continue
-
-            try:
-                ok = bool(p.install_fn())
-                results[name] = {
-                    "installed": ok,
-                    "degraded": not ok,
-                    "reason": "" if ok else "install_returned_false",
-                    "target": p.target_symbol,
-                    "exit_condition": p.exit_condition,
-                }
-                if not ok and self.log:
-                    self.log.warning(f"kaju_astr.compat: 补丁 {name} 安装返回 False，已降级")
-            except Exception as exc:  # noqa: BLE001
-                results[name] = {
-                    "installed": False,
-                    "degraded": True,
-                    "reason": f"install_error:{type(exc).__name__}",
-                    "target": p.target_symbol,
-                    "exit_condition": p.exit_condition,
-                }
-                if self.log:
-                    self.log.warning(f"kaju_astr.compat: 补丁 {name} 安装异常（{exc!r}），已降级")
+                err = f"{phase}_error:{type(exc).__name__}"
+            results[name] = {
+                "installed": ok, "degraded": not ok, "reason": err,
+                "target": p.target_symbol, "exit_condition": p.exit_condition,
+            }
+            if not ok and self.log:
+                failure = "契约自检失败" if phase == "self_check" else "安装异常"
+                self.log.warning(f"kaju_astr.compat: 补丁 {name} ({p.target_symbol}) {failure}（{err}），已降级跳过")
         self.status = results
         return results
 
@@ -87,43 +63,94 @@ class CompatRegistry:
                     pass
 
 
-def _has_attr(module_name: str, symbol: str) -> Callable[[], bool]:
-    def _check() -> bool:
-        import importlib
-        mod = importlib.import_module(module_name)
-        obj = mod
-        for part in symbol.split("."):
-            if not hasattr(obj, part):
-                return False
-            obj = getattr(obj, part)
-        return True
-
-    return _check
+ORIG = "_kaju_router_hooks"
 
 
-def default_registry(log=None) -> CompatRegistry:
-    """Create a registry pre-populated with contract checks for AstrBot v4 host hooks."""
+@dataclass
+class _Bindings:
+    originals: dict[str, Callable]
+    wrappers: dict[str, Callable]
+
+    def active(self, target) -> bool:
+        return all(getattr(target, k, None) is fn for k, fn in self.wrappers.items())
+
+
+class RouterHooks:
+    """Own the exact wrappers installed by one router, even across overlapping reloads."""
+
+    def __init__(self):
+        self._owned = {}
+
+    def owns(self, target):
+        return target in self._owned and vars(target).get(ORIG) is self._owned[target]
+
+    @staticmethod
+    def original(target, name):
+        hooks = vars(target).get(ORIG)
+        return hooks.originals[name] if hooks else getattr(target, name)
+
+    def replace(self, target, **wrappers):
+        originals = {k: self.original(target, k) for k in wrappers}
+        hooks = _Bindings(originals, wrappers)
+        self._owned[target] = hooks
+        setattr(target, ORIG, hooks)
+        for k, wrapper in wrappers.items():
+            setattr(target, k, wrapper)
+        return hooks.active(target)
+
+    def restore(self):
+        for target, hooks in self._owned.items():
+            if not self.owns(target):
+                continue
+            for name, fn in hooks.wrappers.items():
+                if getattr(target, name, None) is fn:
+                    setattr(target, name, hooks.originals[name])
+            delattr(target, ORIG)
+        self._owned.clear()
+
+
+_HOST_HOOKS = {
+    "astr_main_agent_provider_select": (
+        "astrbot.core.astr_main_agent", "", ("_select_provider", "_get_fallback_chat_providers"),
+        "Dynamic provider selection", "Native provider-order hook",
+    ),
+    "tool_loop_runner_iter": (
+        "astrbot.core.agent.runners.tool_loop_agent_runner", "ToolLoopAgentRunner", ("_iter_llm_responses",),
+        "Per-provider timeout", "Native per-provider timeout",
+    ),
+}
+
+
+def _target(name):
+    module, cls, attrs, *_ = _HOST_HOOKS[name]
+    obj = import_module(module)
+    obj = getattr(obj, cls) if cls else obj
+    return obj if all(callable(getattr(obj, k, None)) for k in attrs) else None
+
+
+def compat_status() -> dict[str, dict[str, str | bool]]:
+    """Observe current host bindings without installing anything or relying on plugin load order."""
+    status = {}
+    for name in _HOST_HOOKS:
+        try:
+            target = _target(name)
+        except Exception:  # noqa: BLE001 - a broken host import must not break diagnostics
+            target = None
+        hooks = vars(target).get(ORIG) if target is not None else None
+        installed = isinstance(hooks, _Bindings) and hooks.active(target)
+        status[name] = {"installed": installed, "degraded": not installed,
+                        "reason": "" if installed else "contract_mismatch" if target is None else "not_installed"}
+    return status
+
+
+def router_registry(router, log=None) -> CompatRegistry:
     reg = CompatRegistry(log=log)
-    reg.register(
-        CompatPatch(
-            name="astr_main_agent_provider_select",
-            target_symbol="astrbot.core.astr_main_agent._select_provider",
-            astrbot_version="4.x",
-            reason="Dynamic health-aware provider selection and fallback ordering",
-            exit_condition="Upstream AstrBot adds native provider-order hook",
-            check_fn=_has_attr("astrbot.core.astr_main_agent", "_select_provider"),
-            install_fn=lambda: True,
-        )
-    )
-    reg.register(
-        CompatPatch(
-            name="tool_loop_runner_iter",
-            target_symbol="astrbot.core.agent.runners.tool_loop_agent_runner.ToolLoopAgentRunner._iter_llm_responses",
-            astrbot_version="4.x",
-            reason="Per-attempt timeout & same-host failure skipping across fallback providers",
-            exit_condition="Upstream ToolLoopAgentRunner adds per-provider attempt timeout",
-            check_fn=_has_attr("astrbot.core.agent.runners.tool_loop_agent_runner", "ToolLoopAgentRunner._iter_llm_responses"),
-            install_fn=lambda: True,
-        )
-    )
+    for name, install in (("astr_main_agent_provider_select", router._patch_agent),
+                          ("tool_loop_runner_iter", router._patch_runner)):
+        module, cls, attrs, reason, exit_condition = _HOST_HOOKS[name]
+        reg.register(CompatPatch(
+            name, ".".join(x for x in (module, cls, attrs[0]) if x), "4.x", reason, exit_condition,
+            check_fn=lambda key=name: _target(key) is not None,
+            install_fn=lambda key=name, fn=install: fn(_target(key)),
+        ))
     return reg

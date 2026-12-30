@@ -621,8 +621,11 @@ class SmartChimeIn(Star):
             st.pending = 0
             st.seq += 1
             st.follow = None
+            event.set_extra("_chime_prev_spoke", st.last_spoke)
             st.last_spoke = st.last_wake = time.time()
-            st.partners[sender] = time.time()
+            event.set_extra("_chime_set_spoke", st.last_spoke)
+            event.set_extra("_chime_prev_partner", st.partners.get(sender))
+            st.partners[sender] = st.last_spoke
             await self._hold_until_done(event, st, sender)
             return
 
@@ -729,7 +732,8 @@ class SmartChimeIn(Star):
             event.set_extra("_chime_follow", follow)
             st.last_spoke = time.time()
             self._arm_undo(event, st)
-            st.partners[follow["sender"]] = time.time()
+            event.set_extra("_chime_prev_partner", st.partners.get(follow["sender"]))
+            st.partners[follow["sender"]] = st.last_spoke
             yield event.request_llm(
                 prompt=event.message_str or follow["text"],
                 session_id=event.session_id,
@@ -964,11 +968,12 @@ class SmartChimeIn(Star):
     @filter.on_llm_request(priority=-5)  # 在内置群聊上下文（priority 0）之后
     async def show_late_messages(self, event: AstrMessageEvent, req: ProviderRequest):
         """叫她之后、开始回复之前新来的群消息，也放进这一轮给她看。"""
-        event.set_extra("_ks_wait_for_sent", True)
         if not event.get_group_id():
             return
         st = self._groups[event.unified_msg_origin]
+        event.set_extra("_chime_prev_seen", st.seen_until)
         st.seen_until = time.time()
+        event.set_extra("_chime_set_seen", st.seen_until)
         st.wake_pending.pop(event.get_extra("_chime_wake_token"), None)
         # 只在有人叫她时补：插话/接着聊可能输出 [SKIP]，那样拿走的记录就丢了
         if not self._c("late_messages", True) or not event.is_at_or_wake_command or event.get_extra("_chime_in"):
@@ -1023,6 +1028,8 @@ class SmartChimeIn(Star):
         if not mode or event.get_extra("_chime_undone"):
             return False
         event.set_extra("_chime_undone", True)
+        if pick := event.get_extra("_ks_meme_pick"):
+            pick.finish(False)
         st = self._groups[event.unified_msg_origin]
         if st.last_spoke == event.get_extra("_chime_set_spoke"):
             st.last_spoke = float(event.get_extra("_chime_prev_spoke") or 0.0)
@@ -1106,28 +1113,50 @@ class SmartChimeIn(Star):
                 return
             st = self._groups[event.unified_msg_origin]
             st.reply_start = (time.time(), str(event.get_sender_id()))
-            text = "".join(c.text for c in chain if isinstance(c, Plain))
-            if ASKED.search(text):
-                event.set_extra("_chime_asked", True)
+            event.set_extra("_chime_reply_start", st.reply_start)
+
+    def _unsent(self, event, st, sender):
+        """只退回这轮的预记，期间有其他回复时保留较新的状态。"""
+        stamp = event.get_extra("_chime_set_spoke")
+        if st.reply_start is event.get_extra("_chime_reply_start"):
+            st.reply_start = (0.0, "")
+        if st.seen_until == event.get_extra("_chime_set_seen"):
+            st.seen_until = event.get_extra("_chime_prev_seen") or 0.0
+        if stamp is not None and st.partners.get(sender) == stamp:
+            prev = event.get_extra("_chime_prev_partner")
+            if prev is None:
+                st.partners.pop(sender, None)
+            else:
+                st.partners[sender] = prev
+        if event.get_extra("_chime_in"):
+            self._undo_chime(event)
+        elif st.last_spoke == stamp:
+            st.last_spoke = event.get_extra("_chime_prev_spoke") or 0.0
 
     @filter.after_message_sent()
     async def mark_spoke(self, event: AstrMessageEvent):
-        if commit := event.get_extra("_ks_commit_sent"):
-            event.set_extra("_ks_commit_sent", None)
-            if not event.is_stopped() and not event.get_extra("_chime_undone"):
-                commit()
-        if event.get_group_id():
-            st = self._groups[event.unified_msg_origin]
-            st.last_spoke = time.time()
-            st.refund = None
-            st.reply_end = (time.time(), str(event.get_sender_id()))
+        if not event.get_group_id() or event.get_extra("_chime_receipt_done"):
+            return
+        event.set_extra("_chime_receipt_done", True)
+        st = self._groups[event.unified_msg_origin]
+        sender = str(event.get_sender_id())
+        delivered = event.get_extra("kaju_delivered_parts")
+        if event.is_stopped() or event.get_extra("_chime_undone") or delivered == []:
+            self._unsent(event, st, sender)
+            return
+        st.last_spoke = time.time()
+        st.refund = None
+        st.reply_end = (st.last_spoke, sender)
+        chain = getattr(event.get_result(), "chain", None) or []
+        text = event.get_extra("kaju_sent_text")
+        if text is None:
+            text = "".join(c.text for c in chain if isinstance(c, Plain))
+        # 只发出部分文字时，无法断定哪些重想消息已经答复。
+        if delivered is None or (text and all(c in delivered for c in chain if isinstance(c, (Plain, str)))):
             self._note_replan_covered(st, event)
-            sender = str(event.get_sender_id())
-            # 她自己插的话：最后说话的人并没有在跟她聊，不算"接着聊"的对象
-            # （2026-11-04 插了一句之后，对方接下来跟别人说的话全被当成在跟她说）；
-            # 只有她插话时问了 TA 什么，TA 接下来的话才可能是在回她
-            chimed = event.get_extra("_chime_in") is True
-            if chimed:
-                logger.info("smart_chime_in: 主动插话已发送")
-            if sender and sender != str(event.get_self_id()) and (not chimed or event.get_extra("_chime_asked")):
-                st.partners[sender] = time.time()
+        # 主动插话时，只有实际发出的问句才把最后说话的人算作接着聊的对象。
+        chimed = event.get_extra("_chime_in") is True
+        if chimed:
+            logger.info("smart_chime_in: 主动插话已发送")
+        if sender and sender != str(event.get_self_id()) and (not chimed or ASKED.search(text)):
+            st.partners[sender] = st.last_spoke

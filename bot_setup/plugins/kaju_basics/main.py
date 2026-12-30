@@ -65,25 +65,10 @@ from astrbot.api.message_components import Face, File, Image, Json, Plain, Poke,
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
 from astrbot.core.agent.message import TextPart
-import kaju_core
-
-kaju_core.fresh("senses")  # 热重载这个插件时，重新部署过的感官代码也跟着换新
-from kaju_core import paths  # noqa: E402
-from kaju_core import gpu_busy as _gpu_busy  # noqa: E402
-try:  # gpu_busy 是顶层模块、fresh 换不了：这个插件重载时顺带重读一遍（2026-11-17 加群聊暂停，不用重启）
-    import importlib
-    importlib.reload(_gpu_busy)
-except Exception:  # noqa: BLE001
-    pass
-
-
-def group_quiet() -> str:
-    """群里这会儿不说话的原因（显卡在训练 / 兄长在控制台暂停了群聊），没有返回 ""。"""
-    q = getattr(_gpu_busy, "quiet_group", None)
-    return q() if q else _gpu_busy.busy()
-from kaju_core.senses import media, music, omni, relook  # noqa: E402 — 她的感官（看、听、读）
-
-import kaju_platforms  # noqa: E402
+from kaju_core import paths
+from kaju_core.gpu_busy import quiet_group as group_quiet
+from kaju_core.senses import media, music, omni, relook
+import kaju_platforms
 
 kaju_platforms.fresh("bili", "douyin", "shared")  # 重新部署过的平台代码也跟着换新
 from kaju_platforms.bili import bili  # noqa: E402

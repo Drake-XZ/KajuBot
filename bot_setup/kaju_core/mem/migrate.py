@@ -17,6 +17,7 @@ from kaju_core import env as kaju_env
 from kaju_core.infra import store as json_store
 from kaju_core.memory.rater import line_time
 
+from .extractor import BatchExtractor
 from .repos import UnifiedMemoryStore
 
 _CHAT_RE = re.compile(r"(?:chat_summary:|conversation:)?([pg]\d+)$")
@@ -801,8 +802,24 @@ def migrate_all(root: Path | None = None, db_path: Path | None = None) -> dict[s
         and report["targets"]["open_loops"] == loop_n
         and report["targets"]["relations"] == mx_stats["relations_active"] + mx_stats["relations_deleted"]
     )
+    if report["reconciled"] and report["targets"]["memories"]:
+        _mark_imported_prefix(store)
     store.close()
     return report
+
+
+def _mark_imported_prefix(store: UnifiedMemoryStore) -> None:
+    """Only an explicit migration may skip a contiguous prefix of imported raw rows."""
+    with store.db.transaction() as conn:
+        if store.ops.get_watermark(BatchExtractor.TASK_MAIN) != (0, {}):
+            return
+        boundary = conn.execute("""
+            SELECT COALESCE(MIN(CASE WHEN source_key IS NULL OR
+                (source_key NOT GLOB 'mx:*' AND source_key NOT GLOB 'life:*') THEN id END) - 1, MAX(id), 0)
+            FROM raw_messages
+        """).fetchone()[0]
+        if boundary:
+            store.ops.set_watermark(BatchExtractor.TASK_MAIN, boundary, {"seeded": True})
 
 
 def main(argv: list[str] | None = None) -> int:

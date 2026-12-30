@@ -155,7 +155,7 @@ class Recorder:
             self._warn(f"draft_input {type(e).__name__}: {e}")
             return None
 
-    def end(self, rec: dict | None, final: str = "", used: bool | None = None) -> None:
+    def end(self, rec: dict | None, final: str = "", used: bool | None = None, *, event=None) -> None:
         if rec is None:
             return
         try:
@@ -175,11 +175,26 @@ class Recorder:
             rec["final"] = final
             rec["used"] = bool(used) if used is not None else bool(final) and final.strip() != (rec.get("draft") or "").strip()
             rec["outcome"] = outcome(rec)
+            if final and event is not None and event.get_extra("_ks_wait_for_sent"):
+                event.set_extra("_ks_rewrite_record", rec)
+                return
             self._write(rec)
         except Exception as e:  # noqa: BLE001
             self._warn(f"end {type(e).__name__}: {e}")
             return
-        # 影子规划器（11-14 shadow.py，11-18 关）11-20 删了：大脑模式让主模型自己出指导，用不上了
+
+    def delivered(self, event, sent: str | None) -> None:
+        """保留改写结果，只在实发内容不同时另记一栏。"""
+        rec = event.get_extra("_ks_rewrite_record")
+        if rec is None:
+            return
+        event.set_extra("_ks_rewrite_record", None)
+        if sent is not None and sent != rec["final"]:
+            rec["sent"] = sent
+        try:
+            self._write(rec)
+        except Exception as e:  # noqa: BLE001
+            self._warn(f"delivered {type(e).__name__}: {e}")
 
     def note(self, key: str, item: dict) -> None:
         rec = _CUR.get()
@@ -212,7 +227,7 @@ class Recorder:
             setattr(inner, "_kaju_rec", True)
             setattr(st, name, inner)
 
-        wrap("_guard", lambda said, draft, new, title="", ctx=None, **k: {"new": new}, "guard")
+        wrap("_guard", lambda said, draft, new, *args, **kwargs: {"new": new}, "guard")
 
         fn = getattr(st, "polish", None)
         if fn is not None and not getattr(fn, "_kaju_rec", False):
