@@ -27,7 +27,7 @@ import time
 from kaju_core import people
 from kaju_core.learn.phrases import voice_fit
 from kaju_core.learn.shape import Shape, shape_similarity, signature, strong_skeleton
-from kaju_core.voice import brain, rewrite
+from kaju_core.voice import brain, continuation, rewrite
 
 BANK_FILE = ("kaju_style", "replyer_bank.json")
 LEARNED_FILE = "replyer_learned.json"  # 从真实聊天里长的例句（11-20 晚）
@@ -127,6 +127,11 @@ def user_prompt(kind: str, title: str, ctx: list[str], plan: dict, said: str = "
     """ctx_lines：聊天看最后几行；0 = 给多少看多少（线上回复器自己那份：群聊 50 行、私聊 20 行，11-18）。
     how：这一轮群聊怎么来的（"插话" / "接着聊" / "" = 被叫到或私聊）。"""
     lines = list(ctx or [])
+    # 本轮原话已有单独位置。只合并末尾一模一样的那条，保留时间、图注、引用和排队顺序。
+    if said and lines and re.sub(r"^\d\d:\d\d ", "", lines[-1]) == said:
+        said = lines.pop()
+        if lines and re.fullmatch(r"【\d\d-\d\d】", lines[-1]):
+            lines.pop()
     chat = "\n".join(lines[-ctx_lines:] if ctx_lines > 0 else lines) or "（没有前文）"
     said = said or ((ctx or [""])[-1] if ctx else "")
     if how in HOW_LINE:
@@ -261,6 +266,7 @@ class SelectionState:
     used_ids: tuple = ()
     embedded: bool = False
     vec: list[float] | None = None
+    talk: continuation.Recent | None = None
 
 
 SELECTION = ContextVar[SelectionState | None]("replyer_selection", default=None)
@@ -358,6 +364,8 @@ def pick(bank: list[dict], vec: list[float], k: int = 5, max_novel: int = 2, flo
             continue
         shape = signature(row["line"], titles=names, example=True)
         score = cosine - history_weight * _risk(shape, recent_shapes) - id_weight * (ident in used)
+        if talk := policy.get("talk"):
+            score -= history_weight * talk.example_risk(row)
         rows.append((cosine, index, row, shape, strong_skeleton(shape), score))
     batch = []
     while len(out) < k:
@@ -437,7 +445,7 @@ async def _select_examples(kind, title, said, cfg, state, info):
             policy = ({key.removeprefix("replyer_"): val for key, val in cfg.items() if key.startswith("replyer_")}
                       if use_div else None)
             if policy is not None:
-                policy.update(titles=state.titles, diagnostics=info)
+                policy.update(titles=state.titles, diagnostics=info, talk=state.talk)
             rows = pick(bank, state.vec, k, _number(cfg, "replyer_novel_max", 2),
                         _number(cfg, "replyer_example_min", .52), _number(cfg, "replyer_live_max", 2),
                         _number(cfg, "replyer_old_max", 1), kind, title, policy=policy, **history)

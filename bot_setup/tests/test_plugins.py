@@ -99,7 +99,7 @@ async def style_tests():
     await st.remind(ev, req)
     # bedtime runs on the configured timezone (Asia/Shanghai), not the server clock
     expect("bedtime late (Shanghai clock)", st._is_late(), True)
-    expect("bedtime note: no nag", "不要催对方睡觉" in req.system_prompt, True)
+    expect("bedtime note: no nag", "不要主动催对方早点睡" in req.system_prompt, True)
     await st.after_reply(ev, LLMResponse("早点睡哦"))
     req = ProviderRequest("SYS")
     await st.remind(AstrMessageEvent(text="好困"), req)
@@ -1681,7 +1681,7 @@ def today_tests():
         "share": {"time": "17:20", "text": "文具店荧光笔打折，佳树多买了一支蓝的，想着兄长大人划重点用得上。"}}
     now = dt.datetime(2026, 10, 30, 22, 58)
     quiet = render_note(plan, now, 5, asked=False)
-    expect("not asked: no schedule details", ("荧光笔" in quiet, "账目" in quiet, "不要主动讲" in quiet), (False, False, True))
+    expect("not asked: no schedule details", quiet, "")
     full = render_note(plan, now, 5, asked=True)
     expect("asked: schedule + share", ("账目" in full, "荧光笔打折" in full), (True, True))
 
@@ -2337,7 +2337,8 @@ async def chime_waiting_tests():
         """她刚发完一句（插话，回给 555）→ before 里的消息 → 555 叫她 → 叫她那次的系统提示。"""
         st = p._groups[UMO]
         st.reply_end = (_time.time(), FIVE)
-        await asyncio.sleep(0.01)
+        # 后续消息必须严格晚于 reply_end。Windows 的 time.time() 可能每 15.6 ms 才变一次。
+        await asyncio.sleep(max(0.01, 2 * _time.get_clock_info("time").resolution))
         for e in before:
             await run(p, e)
         w = msg(FIVE, "555", "这勾八佳树", wake=True)

@@ -40,7 +40,7 @@ from kaju_core.voice.respond import build_note as respond_note  # noqa: E402
 from kaju_core.voice.rhythm import NOTE as RHYTHM_NOTE  # noqa: E402
 from kaju_core.voice.rhythm import restyle  # noqa: E402
 from kaju_core.voice.routine import clean_reply, text_of  # noqa: E402
-from kaju_core.voice import records, replan_verify  # noqa: E402
+from kaju_core.voice import continuation, records, replan_verify  # noqa: E402
 from kaju_core.voice.rebuttal import build_note as rebuttal_note  # noqa: E402
 from kaju_core.voice.rebuttal import is_rebuttal, quoted_own  # noqa: E402
 
@@ -1490,9 +1490,16 @@ class StyleMind:
             return
         draft = brain.reference(plan)  # 核对、改错拿“大脑定下的意思”当草稿比
         ctx = [*ctx, *queued_ctx]
+        talk = None
+        if brain_turn and not event.get_extra("_ft_calls"):
+            talk = continuation.recent(ctx, _SAID.get(), plan, rich=_REPLYER_CTX.get(), group=kind == "群聊")
+        state.talk = talk
+        writer_plan = talk.focus(plan) if talk else plan
+        if writer_plan != plan:
+            self._rec.note("continuation", {"focused": True})
         t0 = time.time()
         try:
-            new = await self._write(ctx, plan, kind, title, draft)
+            new = await self._write(ctx, writer_plan, kind, title, draft)
         except Exception as e:  # noqa: BLE001
             if strict:
                 self.log.warning(f"kaju_style: 回复器这边没回（这次不说） {type(e).__name__}: {e}")
@@ -1512,21 +1519,31 @@ class StyleMind:
         done = None  # 最后要发的那一遍
         flagged = None  # 只发回复器的话：核对没过、但总归是回复器写的最后一遍
         flagged_why = ""  # 那一遍核对说的问题（改错用）
+        echo_retry = False  # 本地检测和核对共用一次重写机会
+        echo_backup = None  # 尚未核对，第二遍没写成时仍须走下方同一条核对路径
         fallback = "" if strict else "（发原话）"
         for attempt in range(tries):
             if self._optional_reply_expired(event):
                 self._hush(event, resp)
                 return
-            again = attempt + 1 < tries and held is None
+            again = attempt + 1 < tries and held is None and not echo_retry
             if attempt:
                 if late > 0 and arrived and time.time() - arrived > late:
                     self.log.info("kaju_style: 来不及再写一次了" + ("" if held else fallback))
                     break
+                if echo_retry:
+                    state.exclude_ids = state.used_ids
+                    if talk:
+                        writer_plan = talk.focus(plan, retry=True)
                 try:
-                    new = await self._write(ctx, plan, kind, title, draft)
+                    new = await self._write(ctx, writer_plan, kind, title, draft)
                 except Exception as e:  # noqa: BLE001
                     self.log.info(f"kaju_style: 再写一次没回{'' if held else fallback} {type(e).__name__}: {e}")
-                    break
+                    if echo_backup is None:
+                        break
+                    new = ""
+                if echo_backup and (not new or any(n in new for n in excluded)):
+                    new, state.used_ids = echo_backup
             if new and any(n in new for n in excluded):
                 if again:
                     continue
@@ -1537,6 +1554,23 @@ class StyleMind:
                 if again:
                     continue
                 break
+            if talk and (cut := talk.trim(new)) != new:
+                retry_echo = not cut and not attempt and again
+                self._rec.note("continuation", {"attempt": attempt, "removed": len(new) - len(cut),
+                                                "full": not cut, "retry": retry_echo})
+                if cut:
+                    new = cut
+                elif retry_echo:
+                    echo_retry = True
+                    echo_backup = (new, state.used_ids)
+                    continue
+                elif held:
+                    break
+                elif event.get_extra("_chime_in"):
+                    self._hush(event, resp)
+                    return
+                else:
+                    again = False
             if rewrite.needs_title_guard(new, title, kind) and not cfg.get("guard", True) and not strict:
                 self.log.info(f"kaju_style: 兄长称呼需要核对但核对未启用（发原话） {new[:40]!r}")
                 break
@@ -1586,7 +1620,8 @@ class StyleMind:
                     if strict:
                         flagged = (new, [], attempt, t1)
                         flagged_why = what
-                    if again and not errored:
+                    if again and not errored and not (attempt and "重复" in what):
+                        echo_retry = "重复" in what
                         self.log.info(f"kaju_style: 核对没过（{what}），再写一次 {new[:40]!r}")
                         continue
                     self.log.info(f"kaju_style: 核对没过（{'' if held or strict else '发原话：'}{what}） {new[:40]!r}")
@@ -1622,7 +1657,7 @@ class StyleMind:
                 winner_ids = state.used_ids
             break
         done = done or held
-        if not done and flagged:
+        if not done and flagged and not echo_retry:
             mode = self._guard_fail_mode()
             guard_failed = flagged_why.startswith("核对失败") or flagged_why == "核对结果读不懂"
             repeated = "重复" in flagged_why

@@ -17,7 +17,7 @@ os.environ["STUB_DATA"] = tempfile.mkdtemp()
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
 from astrbot.api.provider import LLMResponse  # noqa: E402
 from astrbot.api.star import Context  # noqa: E402
-from kaju_core.voice import replyer, routine  # noqa: E402
+from kaju_core.voice import continuation, replyer, routine  # noqa: E402
 from kaju_style.main import KajuStyle  # noqa: E402
 
 DRAFT = "兄长大人晚安呀 / 佳树也爱兄长大人"
@@ -66,6 +66,86 @@ class RoutineRules(unittest.TestCase):
         self.assertEqual(routine.load_sent(d), {"a": ["第一句", "第二句"]})
 
 
+class ContinuationRules(unittest.TestCase):
+    def trimmed(self, before, current, reply, *, group=False, rich=None, **plan):
+        ctx = [*before, "小北学长：" + current]
+        talk = continuation.recent(ctx, ctx[-1], plan, group=group, rich=rich)
+        return talk.trim(reply) if talk else reply
+
+    def test_changed_meaning_and_intentional_repetition(self):
+        for said, new in (
+            ("我最喜欢下雨天看书", "佳树也最喜欢下雨天看书"),
+            ("今天加班到晚上十点", "今天加班到晚上十点吗？"),
+            ("我周六去图书馆借书", "佳树周日去图书馆借书"),
+            ("我不喜欢芒果味的蛋糕", "小北学长喜欢芒果味的蛋糕"),
+            ("我把雨伞借给了小南", "小南把雨伞借给了小北学长"),
+            ("又错过了最后一班车", "如果最后一班车也能迟到一次就好了"),
+            ("在地铁上坐了两个小时", "两个小时都够佳树看一部电影了呀"),
+            ("我画了二十张风景画", "你画了十张风景画呀"),
+            ("我家的猫在键盘上睡着了", "「你家的猫在键盘上睡着了」这句好可爱"),
+            ("我家的猫在键盘上睡着了", "你家的猫在键盘上睡着了，因为那里暖和呀"),
+            ("我家的猫在键盘上睡着了", "你家的猫在键盘上睡着了\n[表情:happy]"),
+        ):
+            with self.subTest(new=new):
+                self.assertEqual(self.trimmed([], said, new), new)
+        old = "蓝色的钥匙在抽屉里"
+        for request in ("把刚才的话再说一遍", "请复述原话", "翻译一下刚才的话"):
+            self.assertEqual(self.trimmed(["佳树：" + old], request, old), old)
+        self.assertEqual(self.trimmed(["佳树：" + old], "钥匙在哪呀", old, 要表达的=["回答：" + old]), old)
+        self.assertEqual(self.trimmed(["佳树：" + old], "你记错了", old, 要表达的=["认错：说错了"]), old)
+        self.assertEqual(self.trimmed(["佳树：佳树也爱你 / 快去睡吧"], "晚安，我爱你", "佳树也爱你，快去睡吧"),
+                         "佳树也爱你，快去睡吧")
+
+    def test_bounded_history_and_complete_units(self):
+        old, fresh = "这场雪下了整整一夜", "佳树想踩第一串脚印"
+        self.assertEqual(self.trimmed(["佳树：" + old], "还在下", old + "呀\n" + fresh), fresh)
+        self.assertEqual(self.trimmed(["佳树：" + old], "还在下", fresh + "，" + old + "呀"), fresh)
+        self.assertEqual(self.trimmed(["小北学长：" + old], "还在下", old + "呀，" + fresh, group=True), fresh)
+        self.assertEqual(self.trimmed(["小南学姐：" + old], "还在下", old, group=True), old)
+        self.assertEqual(self.trimmed([], old, "哇，" + old + "呀，" + fresh), "哇，" + fresh)
+        self.assertEqual(self.trimmed([], old, "小北学长，" + old + "呀"), "")
+        self.assertEqual(self.trimmed([], old, "  " + fresh + "\r\n快看呀  "), "  " + fresh + "\r\n快看呀  ")
+        for marker in ("【11-02】", "13:31 小北学长：还在下"):
+            rich = ["13:00 佳树(你)：" + old, marker, "13:32 小北学长：还在下"]
+            self.assertEqual(self.trimmed(["佳树：" + old], "还在下", old, rich=rich), old)
+
+    def test_writer_keeps_caption_and_does_not_double_current_line(self):
+        said = "小北学长：刚画了一只猫"
+        for tail in (said, "10:31 " + said):
+            prompt = replyer.user_prompt("群聊", "小北学长", ["10:30 佳树(你)：画好了吗", tail], {}, said)
+            self.assertEqual(prompt.count(said), 1)
+            self.assertIn(tail, prompt)
+        rich = "10:31 小北学长：（回复佳树：画好了吗）刚画了一只猫 [图片：一只黑猫]"
+        self.assertIn(rich, replyer.user_prompt("群聊", "小北学长", [rich], {}, said))
+
+    def test_prefer_a_new_reaction_within_relevant_examples(self):
+        user = "我家的猫在键盘上睡着了"
+        said = "小北学长：" + user
+        talk = continuation.recent([said], said, {})
+        rows = [dict(line=phrase, situation=user, vec=[1, 0]) for phrase in
+                ("你家的猫在键盘上睡着了呀", "佳树猜它在等鼠标动起来")]
+        self.assertEqual(replyer.pick(rows, [1, 0], k=1, policy={"talk": talk}), rows[1:])
+        rows[1]["vec"] = [0, 1]
+        self.assertEqual(replyer.pick(rows, [1, 0], k=1, policy={"talk": talk}), rows[:1])
+
+    def test_no_transfer_of_actor_time_or_quantity(self):
+        for old, reply in (
+            ("小南喜欢听古典音乐", "你喜欢听古典音乐呀"),
+            ("我妹妹喜欢吃草莓蛋糕", "你喜欢吃草莓蛋糕呀"),
+            ("我昨天又加班到十点", "你今天又加班到十点呀"),
+            ("我把画册借给小南", "小南把画册借给你"),
+            ("我刚到学校门口等你", "佳树刚到学校门口等你"),
+        ):
+            with self.subTest(old=old):
+                self.assertEqual(self.trimmed([], old, reply), reply)
+        text = "报告白写三次真的很心疼呢"
+        ctx = ["小北学长：报告丢了两次", "佳树：白写了一整篇报告 / 佳树听着都心疼"]
+        self.assertEqual(self.trimmed(ctx, "随便聊聊吧", text), text)
+        for old, new in (("我妹妹喜欢吃草莓蛋糕", "我喜欢吃草莓蛋糕"),
+                         ("周日去学校门口见面", "周日去学校见面")):
+            self.assertEqual(self.trimmed(["佳树：" + old], "嗯嗯", new), new)
+
+
 class RoutineLive(unittest.IsolatedAsyncioTestCase):
     def make(self, writes, guards=None, cfg=None, sent=(OLD,)):
         style = KajuStyle(Context(), {"rewrite": {"enable": True, **(cfg or {})}})
@@ -106,6 +186,87 @@ class RoutineLive(unittest.IsolatedAsyncioTestCase):
         resp = LLMResponse(DRAFT)
         await style.rewrite_reply(self.ev, resp)
         return resp.completion_text
+
+    async def planned(self, style, ctx, **plan):
+        title, _, self.ev.message_str = ctx[-1].partition("：")
+        self.ev.set_extra("_ks_rw_ctx", ctx)
+        self.ev.set_extra("_ks_rw_title", title)
+        self.ev.set_extra("_ks_brain", True)
+        resp = LLMResponse(json.dumps({"局面": "在聊天", **plan}, ensure_ascii=False))
+        await style.rewrite_reply(self.ev, resp)
+        return resp.completion_text
+
+    async def test_continue_from_previous_turn_before_guard(self):
+        ctx = ["兄长大人：长篇报告丢了两次", "佳树：白写了好久的报告 / 佳树也替兄长大人心疼",
+               "兄长大人：给我挑个笑话吧"]
+        s = self.make(["好呀\n报告白写两次真的很心疼呢，佳树想起一个冷笑话"])
+        self.ev.set_extra("_ks_rw_replyer", [
+            "【11-02】", "09:36 兄长大人：长篇报告丢了两次", "09:36 兄长大人：愁死了",
+            "09:37 佳树(你)：白写了好久的报告 / 佳树也替兄长大人心疼", "09:38 " + ctx[-1]])
+        scene = "兄长大人的报告丢了两次，现在要听笑话"
+        got = await self.planned(s, ctx, 局面=scene, 要接住的="兄长大人想听笑话",
+                                 对方需要="倾听：报告白写了很心疼", 要表达的=["分享：一个冷笑话"])
+        self.assertEqual(got, "好呀\n佳树想起一个冷笑话")
+        self.assertEqual(self.gcalls, [got])
+        self.assertEqual(len(self.wcalls), 1)
+        self.assertNotIn("报告", self.wcalls[0])
+        self.assertEqual(self.ev.get_extra("_ks_plan")["局面"], scene)
+        self.assertEqual(self.ev.get_extra("kaju_style_rewritten")["new"], got)
+
+    async def test_echo_of_user_keeps_original_joke_and_question(self):
+        tail = "看来它想替你上班呢\n它打了几个字呀？"
+        s = self.make(["原来你家的猫在键盘上睡着了呀\n" + tail])
+        got = await self.planned(s, ["兄长大人：我家的猫在键盘上睡着了"],
+                                 要表达的=["反应：你家的猫在键盘上睡着了", "反问：敲了什么"])
+        self.assertEqual(got, tail)
+        self.assertNotIn("键盘", self.wcalls[0])
+        self.assertIn("敲了什么", self.wcalls[0])
+        self.assertEqual(self.gcalls, [tail])
+
+    async def test_full_echo_spends_only_one_existing_retry(self):
+        echo = "原来今天又加班到十点了呀"
+        fresh = "佳树光看时钟都觉得累了"
+        s = self.make([echo, fresh, "第三遍"], cfg={"retry": 4})
+        self.assertEqual(await self.planned(s, ["兄长大人：今天又加班到晚上十点"]), fresh)
+        self.assertEqual((len(self.wcalls), self.gcalls), (2, [fresh]))
+
+    async def test_echo_retry_exhausted_or_disabled(self):
+        echo = "今天又加班到十点了呀"
+        for retry, second in ((0, FRESH), (1, ""), (4, echo)):
+            with self.subTest(retry=retry):
+                s = self.make([echo, second, "第三遍"], cfg={"retry": retry})
+                self.assertEqual(await self.planned(s, ["兄长大人：今天又加班到十点"]), echo)
+                self.assertEqual((len(self.wcalls), self.gcalls), (2 if retry else 1, [echo]))
+
+    async def test_guard_and_local_check_share_the_same_rewrite_limit(self):
+        for first, guards in (
+            ("佳树替你心疼", [(True, "重复", True), (True, "重复", True)]),
+            ("今天又加班到十点了呀", [(True, "编事", True)]),
+        ):
+            with self.subTest(first=first):
+                s = self.make([first, "第二遍", "第三遍"], guards=guards, cfg={"retry": 5})
+                self.assertEqual(await self.planned(s, ["兄长大人：今天又加班到十点"]), "")
+                self.assertEqual(len(self.wcalls), 2)
+                self.assertFalse(self.ev.get_extra("kaju_style_busy"))
+
+    async def test_keep_tool_results_and_drop_unsolicited_repeats(self):
+        old = "新的车票已经订好了"
+        s = self.make([old])
+        self.ev.set_extra("_ft_calls", [{"tool": "book"}])
+        self.assertEqual(await self.planned(s, ["佳树：" + old, "兄长大人：好的"]), old)
+        self.assertEqual((len(self.wcalls), self.gcalls), (1, [old]))
+        s = self.make([old, old])
+        self.ev.set_extra("_chime_in", True)
+        self.ev._g = "test"
+        self.assertEqual(await self.planned(s, ["佳树：" + old, "兄长大人：好的"]), "")
+        self.assertEqual((len(self.wcalls), self.gcalls), (2, []))
+
+    async def test_expired_while_writing_never_retries(self):
+        msg = "这道题卡了好几个小时"
+        s = self.make([msg, FRESH])
+        self.ev.set_extra("_chime_obsolete", lambda: bool(self.wcalls))
+        self.assertEqual(await self.planned(s, ["兄长大人：" + msg]), "")
+        self.assertEqual((len(self.wcalls), self.gcalls), (1, []))
 
     async def test_log_mode_sends_first_and_writes_once(self):
         s = self.make([SAME, FRESH])
@@ -161,10 +322,16 @@ class RoutineLive(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.wcalls), 2)
 
     async def test_shape_retry_selection_and_history(self):
+        await self.check_retry_selection(echo=False)
+
+    async def test_echo_retry_changes_examples_without_embedding_again(self):
+        await self.check_retry_selection(echo=True)
+
+    async def check_retry_selection(self, *, echo):
         from unittest.mock import patch, AsyncMock
         from kaju_core.senses import omni
         original = replyer.reply
-        high = "是甲还是乙"
+        high = "这道题卡了好几个小时" if echo else "是甲还是乙"
         style = self.make([high, FRESH], cfg={"shape_retry": "on", "replyer_examples": 1}, sent=[high] * 3)
         bank = [dict(id=str(i), vec=[1, 0], line=line, situation="") for i, line in enumerate(("甲选项", "乙选项"))]
         key = dict(fmt="openai", name="test")
@@ -172,7 +339,11 @@ class RoutineLive(unittest.IsolatedAsyncioTestCase):
                 patch.object(replyer, "embed", AsyncMock(return_value=[1, 0])) as embed, \
                 patch.object(replyer, "keys_for", return_value=[key]), patch.object(omni, "plan", return_value=[(key, 0)]), \
                 patch.object(omni, "_note"), patch.object(omni, "_openai_chat", side_effect=[high, FRESH]) as chat:
-            self.assertEqual(await self.reply(style), FRESH)
+            if echo:
+                self.assertEqual(await self.planned(style, ["兄长大人：" + high]), FRESH)
+                self.assertEqual(self.gcalls, [FRESH])
+            else:
+                self.assertEqual(await self.reply(style), FRESH)
             embed.assert_awaited_once()
             prompts = [call.args[1][0]["content"] for call in chat.call_args_list]
             self.assertIn("甲选项", prompts[0])
