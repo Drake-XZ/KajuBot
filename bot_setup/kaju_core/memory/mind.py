@@ -1268,7 +1268,7 @@ class MemoryMind:
         event.set_extra("memory_weight_offered", offered)
 
     # ------------------------------------------------------------ 5. 触景生情（cue.py）
-    def find_cue(self, chat_id: str, text: str, now: float, skip: set[str] | None = None) -> dict | None:
+    def find_cue(self, chat_id: str, text: str, now: float, skip: set[str] | None = None, *, allowed=None) -> dict | None:
         """这句话有没有勾起这个聊天里一段（不是这轮 memorix 已经给她看的）旧记忆；返回可检索性最高的那段。"""
         msg_kw = weigh.keywords(text or "")
         if not msg_kw or not self._kw:
@@ -1278,8 +1278,12 @@ class MemoryMind:
         cool = float(self._cfg("cue.memory_cooldown_hours", 72)) * 3600
         min_cue, need = float(self._cfg("cue.min_cue", 0.35)), float(self._cfg("cue.threshold", 0.5))
         need_inner = float(self._cfg("cue.inner_threshold", 0.45))  # 她自己的心里话（感觉）最容易被勾起来
+        explicit = cue.requested(text)
         best = None
-        for h, d in self._docs.items():
+        for h in self._docs if allowed is None else allowed:
+            d = self._docs.get(h)
+            if not d:
+                continue
             p = self._state["paras"].get(h)
             if (not p or p.get("g") is None or h in skip or self._source(d) != chat_id or not review.allow_recall(p)
                     or not d["source"].startswith(fade.FADEABLE) or now - d["created"] < min_age
@@ -1289,7 +1293,7 @@ class MemoryMind:
             if not cue.worth(p, inner):
                 continue
             score, terms = cue.cue_score(msg_kw, self._kw.get(f"p:{h}", set()), self._df, self._ndocs, self._common)
-            if score < min_cue:
+            if score < min_cue or not (explicit or cue.connected(terms)):
                 continue
             r = cue.retrievability(cue=score, **cue.features(p, now, inner=inner))
             if r >= (need_inner if inner else need) and (best is None or r > best["r"]):
@@ -1315,13 +1319,29 @@ class MemoryMind:
         chat, now = self._chat(event), time.time()
         if not text or now - float(self._state["cue_chat"].get(chat, 0)) < float(self._cfg("cue.chat_cooldown_minutes", 30)) * 60:
             return
+        # 统一检索已做会话隔离、纠错和重排。旧快照只为命中的记忆补情绪，不再提供第二份正文。
+        bridge = parts.get("kaju_bridge")
+        allowed = None
+        if bridge and not self._memorix():
+            allowed = event.get_extra("kaju_mem_hits")
+            if not allowed:
+                return
+            ctx = bridge.query_context(event)
+            if ctx.platform != "qq" or ctx.chat_id != chat:
+                return
         offered = event.get_extra("memory_weight_offered", []) or []
-        hit = self.find_cue(chat, text, now, {o["id"][2:] for o in offered if o["id"].startswith("p:")})
+        skip = {o["id"][2:] for o in offered if o["id"].startswith("p:")}
+        hit = self.find_cue(chat, text, now, skip, allowed=allowed)
         if not hit:
             return
-        note, shown_text = self.cue_note(hit, now)
-        req.system_prompt = (req.system_prompt or "") + "\n\n" + note
-        event.set_extra("memory_weight_offered", offered + [{"id": f"p:{hit['hash']}", "text": shown_text, "terms": hit["terms"]}])
+        if allowed is None:
+            note, shown_text = self.cue_note(hit, now)
+            if not shown_text:
+                return
+            req.system_prompt = (req.system_prompt or "") + "\n\n" + note
+            event.set_extra("memory_weight_offered", offered + [{"id": f"p:{hit['hash']}", "text": shown_text, "terms": hit["terms"]}])
+        else:
+            shown_text = "、".join(hit["terms"])
         self._state["cue_last"][hit["hash"]] = now
         self._state["cue_chat"][chat] = now
         self.log.info(f"memory_weight: 触景生情（{'、'.join(hit['terms'])}，线索{hit['cue']}，可检索性{hit['r']}）→ {shown_text[:50]}")

@@ -137,6 +137,9 @@ LONGSUM = ("佳树与兄长大人约定每晚十点半写一条说说记录生�
            "佳树还介绍自己喜欢做饭和烤点心，最近在练戚风蛋糕，也会整理房间。"
            "后来两人互道晚安，又聊了表情包、群里的事情和明天的天气，佳树提醒兄长大人早点睡。")
 expect("fragment keeps cued sentence", cue.fragment(LONGSUM, ["戚风"]), "……佳树还介绍自己喜欢做饭和烤点心，最近在练戚风蛋糕，也会整理房间。……")
+mixed = "不相干的内容。" * 14 + "Studio 这次换了图标。" + "其他内容。" * 10
+expect("fragment matches normalized Latin tokens", cue.fragment(mixed, ["studio"]), "……Studio 这次换了图标。……")
+expect("no matching sentence does not expose a whole paragraph", cue.fragment(mixed, ["album"]), "")
 expect("fragment short untouched", cue.fragment("短的不切", ["戚风"]), "短的不切")
 expect("name hints only mentioned", fade.name_hints("佳树称其为女王大人", [("来点作用吧", "女王大人"), ("哆啦a梦", "哆啦学长")]),
        "\n称呼对照（以这个为准，别把称呼安到别人头上）：来点作用吧＝女王大人")
@@ -394,6 +397,24 @@ async def main():
         req_o = ProviderRequest(system_prompt="人设")
         await mw.cue_recall(ev_o, req_o)
         expect("already offered by memorix → no cue", "【触景生情】" in req_o.system_prompt, False)
+        # 统一库未选中时不能从旧快照补发。命中时只牵动心情，不再给写手第二份正文。
+        from types import SimpleNamespace
+        bridge = SimpleNamespace(query_context=lambda _: SimpleNamespace(platform="qq", chat_id="p" + OWNER))
+        legacy, ctx.stars = ctx.stars, []
+        _parts.register("kaju_bridge", bridge)
+        try:
+            for ids in ([], ["unrelated"], [H_SERIOUS]):
+                ask = AstrMessageEvent(sender=OWNER, text="还记得我说的肺腑之言吗")
+                ask.set_extra("kaju_mem_hits", ids)
+                req = ProviderRequest(system_prompt="static")
+                before = len(fake_heart.calls)
+                await mw.cue_recall(ask, req)
+                expect("unified never duplicates cue", req.system_prompt, "static")
+                expect("unified no legacy carry", ask.get_extra("memory_weight_offered"), None)
+                expect("only authorized cue moves heart", len(fake_heart.calls) - before, int(H_SERIOUS in ids))
+        finally:
+            _parts.unregister("kaju_bridge", bridge)
+            ctx.stars = legacy
         expect("too fresh → no cue", mw.find_cue(OWNER, "肺腑之言", ts("2026-10-30", "06:00")), None)
     finally:
         _time.time = real_time

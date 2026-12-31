@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
+from kaju_core.memory import cue
 from kaju_core.voice import routine
 
 _REQUEST = re.compile(r"复述|重复|原话|原样|一字不|照[说念读抄]|再[说讲发念读]一[次遍下]|刚才说[的了]|总结|翻译[一下成]|转告")
@@ -15,6 +16,36 @@ _QUANTITY = re.compile(_NUMBER.pattern + r"[次遍回]")
 _TIME = re.compile(r"^(\d\d):(\d\d) ")
 _SWAP = str.maketrans("我你", "你我")
 _CLOCK = re.compile(r"(?:早上|上午|下午|晚上|夜里)(?=" + _NUMBER.pattern + r"点)")
+
+
+_RECALL = re.compile(r"记得|想起")
+_PAST = re.compile(_RECALL.pattern + r"|当时|那时|上次|那次|以前|曾经|[天周月年]前|去年")
+
+
+def focus_memory(plan, said, recent):
+    """大脑可以用背景做判断。写手和核对只接收本轮需要讲的往事。"""
+    points = plan.get("要表达的") or []
+    if (cue.requested(said) or _REQUEST.search(said)
+            or any(p.startswith(("认错", "纠正", "复述", "转达")) for p in points)):
+        return plan
+
+    def optional(item):
+        kind, _, body = item.replace(":", "：", 1).partition("：")
+        kind = kind.strip()
+        return kind in ("记忆", "回忆", "记得") or (kind in ("分享", "联想") and _PAST.search(body))
+
+    core = [p for p in points if not optional(p)]
+    background = plan.get("背景") or []
+    if core == points and not any(optional(p) for p in background):
+        return plan
+    topics = cue.anchors(said)
+    repeated = any(_RECALL.search(line) for line in recent[-3:])
+    kept = [p for p in points if p in core or (not repeated and cue.supports(said, topics, p))]
+    # 本轮已决定要说的内容保留相应证据，不能因刚提过往事就丢掉事实依据。
+    evidence = cue.anchors(" ".join(re.split("[:：]", p, 1)[-1] for p in kept))
+    context = [p for p in background if not optional(p) or cue.connected(evidence & cue.anchors(p))
+               or (not repeated and cue.supports(said, topics, p))]
+    return {**plan, "要表达的": kept, "背景": context}
 
 
 def _key(text):

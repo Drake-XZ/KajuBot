@@ -65,7 +65,7 @@ from astrbot.api.star import Context, Star, register
 import kaju_core
 kaju_core.fresh("memory")  # 热重载这个插件时，重新部署过的 kaju_core.memory 也跟着换新
 from kaju_core.memory.mind import *  # noqa: E402,F401,F403 — 老名字（常量、函数）：测试和别处还从这里拿
-from kaju_core.memory.mind import MemoryMind  # noqa: E402
+from kaju_core.memory.mind import PLUGIN_NAME, MemoryMind  # noqa: E402
 from kaju_astr import AstrBody, plugin_log  # noqa: E402
 
 
@@ -96,7 +96,7 @@ class MemoryWeight(MemoryMind, Star):
     async def collect_offered(self, event: AstrMessageEvent, req: ProviderRequest):
         return await MemoryMind.collect_offered(self, event, req)
 
-    @filter.on_llm_request(priority=-11)  # collect_offered（-10）之后：知道 memorix 这轮已经给了哪些
+    @filter.on_llm_request(priority=-41)  # 统一记忆检索（-40）之后，只处理本轮允许的联想
     async def cue_recall(self, event: AstrMessageEvent, req: ProviderRequest):
         return await MemoryMind.cue_recall(self, event, req)
 

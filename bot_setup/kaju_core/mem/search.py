@@ -131,7 +131,8 @@ class HybridRetriever:
         self.store = store
         self.embed = embed_service
 
-    def previous_topic(self, ctx: QueryContext, sender: str, before: float, raw_id: int = 0) -> str:
+    def previous_topic(self, ctx: QueryContext, sender: str, before: float, raw_id: int = 0, *,
+                       followup: bool = False) -> str:
         """Only the immediately preceding exchange, never another speaker's thread."""
         with self.store.db.readonly() as conn:
             rows = conn.execute(
@@ -149,8 +150,11 @@ class HybridRetriever:
         field, subject, topic = facts.question_topic(last)
         if field:
             return subject[-24:] + topic
-        common = content_words(last) & content_words(rows[0]["content"][:200])
-        return max((w for w in common if len(w) >= 3), key=lambda w: (len(w), w), default="")
+        terms = content_words(last)
+        common = terms & content_words(rows[0]["content"][:200])
+        # 短句没被助手复述时，只有纯追问可以接回同一人的原句。
+        fallback = last if followup and 4 <= len(last) <= 40 and terms and not last.startswith("/") else ""
+        return max((w for w in common if len(w) >= 3), key=lambda w: (len(w), w), default=fallback)
 
     async def search_memories(
         self,

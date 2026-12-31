@@ -512,6 +512,54 @@ class TestP3VoiceAndPrompts(unittest.IsolatedAsyncioTestCase):
         self.assertIn("kaju_mem.db: OK", str(out[0]))
         self.assertIn("旧版 memorix: 已退役", str(out[0]))
 
+    async def test_automatic_recall_needs_support_but_explicit_search_keeps_evidence(self):
+        bridge = self._offline_bridge()
+        target = dict(id="old", kind="summary", chat_id="g1", content="同学去年买了 Studio 年卡",
+                      event_ts=1, status="active", rerank_score=0.76)
+        unrelated = dict(target, id="weak", kind="person_fact", content="同学喜欢壁球",
+                         rerank_score=None, vec_score=0.56, owner_qq="7")
+        search = AsyncMock(return_value={"hits": [target, unrelated], "degraded_rerank": True})
+        with patch.object(bridge.container.retriever, "search_memories", search):
+            for message, ids in (("Studio 今天修复了闪退", []), ("同学买的 Studio 年卡", ["old"])):
+                ev = AstrMessageEvent(sender="7", group="1", text=message)
+                req = ProviderRequest(system_prompt="static")
+                await bridge.inject_memories(ev, req)
+                self.assertEqual(ev.get_extra("kaju_mem_hits") or [], ids)
+                self.assertEqual(len(req.extra_user_content_parts), len(ids))
+                self.assertEqual(req.system_prompt, "static")
+            # 新生成的摘要也可能引用刚才那次跑题，不能因时间新就直接拿来再讲。
+            fresh = dict(target, event_ts=dt.datetime.now().timestamp(), rerank_score=0.49)
+            self.assertEqual(bridge._automatic_hits("Studio 今天闪退", [fresh]), [])
+            self.assertEqual(bridge._automatic_hits("Studio", [target]), [])
+            meme = dict(target, content="有人教过接梗“西瓜西瓜，开门吧”")
+            self.assertEqual(bridge._automatic_hits("西瓜西瓜！", [meme]), [meme])
+            self.assertEqual(bridge._automatic_hits("Studio 年卡", [fresh]), [fresh])
+            search.return_value = {"hits": [target]}
+            ev = AstrMessageEvent(sender="7", group="1", text="还记得谁买过 Studio 吗")
+            await bridge.inject_memories(ev, ProviderRequest())
+            self.assertEqual(ev.get_extra("kaju_mem_hits"), ["old"])
+            self.assertIn("年卡", await bridge.search_memory(ev, "Studio"))
+
+    async def test_short_followup_uses_own_topic_even_if_not_echoed(self):
+        bridge = self._offline_bridge()
+        last = "西瓜西瓜，开门吧"
+        store = bridge.container.memory_store
+        for role, sender, text, ts in (("user", "7", last, 100), ("assistant", "bot", "然后呢", 101)):
+            store.raw.append(chat_id="g1", platform="qq", scope="group", sender_id=sender,
+                             sender_name=sender, role=role, content=text, ts=ts)
+        ask = "之前在群聊里有别人教过你吗"
+        search = AsyncMock(return_value={"hits": []})
+        with patch.object(bridge.container.retriever, "search_memories", search):
+            for sender, group, ts, text, follows in (
+                ("7", "1", 120, ask, True), ("7", "1", 120, "谁教的？", True),
+                ("8", "1", 120, ask, False), ("7", "2", 120, ask, False),
+                ("7", "1", 700, ask, False), ("7", "1", 120, "谁教你滑板的", False),
+            ):
+                ev = AstrMessageEvent(sender=sender, group=group, text=text)
+                ev.created_at = ts
+                await bridge.inject_memories(ev, ProviderRequest(contexts=[{"role": "assistant", "content": "然后呢"}]))
+                self.assertEqual(search.await_args.args[0], f"{last} {text}" if follows else text)
+
     async def test_retired_imports_do_not_reappear_through_legacy_hooks(self):
         bridge = self._offline_bridge()
         store = bridge.container.memory_store

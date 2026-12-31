@@ -36,6 +36,39 @@ V4 = {"enable": True, "shadow_plan": False}
 
 
 class Pure(unittest.TestCase):
+    def test_memory_relevance_and_continuity(self):
+        from kaju_core.voice.continuation import focus_memory
+        plan = {**PLAN, "要表达的": ["反应：也很期待", "分享：记得海边露营遇到了流星"],
+                "背景": ["记忆：海边露营那天的流星", "偏好：喜欢户外活动"]}
+        self.assertEqual(focus_memory(plan, "海边露营又有流星吗", []), plan)
+        self.assertEqual(focus_memory(plan, "还记得那次吗", ["佳树记得"]), plan)
+        self.assertEqual(focus_memory(plan, "那是谁说的", []), plan)
+        self.assertEqual(focus_memory(plan, "你记得海边那晚吗", ["佳树记得"]), plan)
+        quiet = focus_memory(plan, "海边露营又有流星", ["佳树记得那场雨"])
+        self.assertEqual(quiet["要表达的"], ["反应：也很期待"])
+        self.assertEqual(quiet["背景"], ["偏好：喜欢户外活动"])
+        self.assertEqual(len(plan["要表达的"]), 2)
+        care = {**PLAN, "要表达的": ["关心：问排练还顺利吗", "答应：明天提醒排练"]}
+        self.assertEqual(focus_memory(care, "我回来了", []), care)
+        aside = {**PLAN, "要表达的": ["立场：觉得有深意"], "背景": ["分享：记得画展去年举办过五次"]}
+        self.assertEqual(focus_memory(aside, "画展这次主题挺特别", [])["背景"], [])
+        self.assertEqual(focus_memory(aside, "画展去年举办了几次", [])["背景"], aside["背景"])
+        self.assertEqual(focus_memory(aside, "他们刚刚聊的啥", []), aside)
+        checked = {**PLAN, "要表达的": ["认错：说错人了"], "背景": ["记忆：小甲转述了小乙的话"]}
+        self.assertEqual(focus_memory(checked, "跟他没关系", ["佳树记得"]), checked)
+        link = {**PLAN, "要表达的": ["反应：很惊喜", "联想：刚查到的展览也有海边摄影"],
+                "背景": ["分享：海边摄影在三楼展出"]}
+        self.assertEqual(focus_memory(link, "好巧啊", ["佳树记得"]), link)
+        present = {**PLAN, "要表达的": ["反应：好巧"], "背景": ["分享：刚查到展览在三楼", "分享：自己是学生"]}
+        self.assertEqual(focus_memory(present, "真的吗呀", []), present)
+        brief = {**PLAN, "要表达的": [], "背景": ["分享：当时也看过那场展览"]}
+        self.assertEqual(focus_memory(brief, "今天下雨了", [])["背景"], [])
+        past = {**PLAN, "要表达的": ["反应：真巧", "分享：上次也在这里看到过展览"]}
+        self.assertEqual(focus_memory(past, "今天下雨了", [])["要表达的"], ["反应：真巧"])
+        only = {**PLAN, "要表达的": ["分享：记得去年音乐节下雨了"]}
+        self.assertEqual(focus_memory(only, "这次音乐节票好贵", [])["要表达的"], [])
+        self.assertEqual(focus_memory(only, "还记得上次音乐节吗", []), only)
+
     def test_swap_persona(self):
         s = brain.swap_persona(SYS)
         self.assertNotIn("你叫温水佳树，初三。", s)
@@ -172,6 +205,24 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, "明晚有空的兄长大人！找佳树有什么事吗？\n&&happy&&")
         self.assertEqual(self.guards, [brain.reference(PLAN)])  # 核对拿大脑定下的意思比
         self.assertEqual(ev.get_extra("kaju_style_rewritten")["new"].split("\n")[0], "明晚有空的兄长大人！找佳树有什么事吗？")
+
+    async def test_memory_is_optional_for_both_writer_and_checker(self):
+        style = self.make(writes=["确实呢", "确实呢"])
+        for group in ("", "22"):
+            ev = AstrMessageEvent(text="Studio 这次图标挺好看", group=group)
+            ev.set_extra("_ks_brain", True)
+            ev.set_extra("_ks_rw_ctx", ["同学：" + ev.message_str])
+            ev.set_extra("_ks_rw_title", "同学")
+            plan = {**PLAN, "局面": "聊图标", "要接住的": "同学觉得新图标好看",
+                    "要表达的": ["反应：也觉得好看", "分享：记得有人去年买了 Studio 年卡"],
+                    "背景": ["记忆：上个月 Studio 涨价", "关系：同学是朋友"]}
+            resp = LLMResponse(json.dumps(plan, ensure_ascii=False))
+            await style.rewrite_reply(ev, resp)
+            self.assertEqual(resp.completion_text, "确实呢")
+            self.assertEqual(self.bodies[-1]["plan"]["要表达的"], plan["要表达的"][:1])
+            self.assertEqual(self.bodies[-1]["plan"]["背景"], plan["背景"][1:])
+            self.assertNotIn("年卡", self.guards[-1])
+            self.assertNotIn("涨价", self.guards[-1])
 
     async def test_unparsable_without_request_says_busy(self):
         # 没有记下大脑那一轮的请求（再问不了）：私聊说一句在忙，不拿它写的话去摘卡（11-21 起没有卡了）
@@ -730,7 +781,7 @@ class GroupAt(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(brain.at_targets(["王家"], recs, "487", self.who), [])  # 对上好几个人：不猜
 
     async def test_flow_and_chain(self):
-        from astrbot.api.message_components import At, Plain
+        from astrbot.api.message_components import Plain
         from kaju_core import people
         flow = Flow()
         flow.addCleanup = self.addCleanup

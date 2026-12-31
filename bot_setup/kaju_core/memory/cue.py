@@ -16,6 +16,11 @@ from __future__ import annotations
 import math
 import re
 
+from ..infra.keys import normalize_key
+from . import weigh
+from .carry import is_followup
+from .review import CORRECTION
+
 W = {"s": 0.9, "e": 0.8, "cue": 4.13, "recency": 0.4, "recall": 0.3, "interf": 0.7, "bias": -3.44}
 
 # 记忆开头的时间、场合和心里话的套话，对上了也不算线索
@@ -25,6 +30,29 @@ CUE_STOP = set("""
 兄长 兄长大人 佳树 温水 温水佳树 学长 学姐 群友 大家 对方 一起 东西 事情 感觉 觉得 好像 可能 还是 就是
 早安 晚安 午安 早上好 晚上好 中午好 下午好 拜拜 再见 谢谢 哈哈 哈哈哈 嘿嘿 嗯嗯 好的 好吧 没事 不用 惦记 喜欢 开心 难过
 """.split())
+
+
+def requested(text: str) -> bool:
+    """主动追问往事、核对归属时，不用闲聊的联想门槛。"""
+    return bool(is_followup(text) or CORRECTION.search(text) or re.search(
+        r"记不记得|还记得|记得.{0,48}(?:[吗呢？?]|谁|哪|什么|怎么|多少)|想得起来|回忆|聊天记录|(?:说|聊|讲)了?的?(?:什么|啥)|谁(?:说|教|提|发)"
+        r"|(?:上次|那次|之前|以前|当时).{0,36}(?:谁|哪|说|教|做|提|什么|[吗呢？?])", text))
+
+
+def anchors(text: str) -> set[str]:
+    return weigh.keywords(text) - CUE_STOP
+
+
+def connected(terms) -> bool:
+    """同一词的长短切分只算一条线索。"""
+    longest = max(terms, key=len, default="")
+    return any(term not in longest for term in terms)
+
+
+def supports(query: str, words: set[str], body: str) -> bool:
+    """整句接梗允许标点变化。单独的英文产品名不能把相关旧事全带出来。"""
+    key = normalize_key(query)
+    return (len(key) >= 4 and not key.isascii() and key in normalize_key(body)) or connected(words & anchors(body))
 
 
 def idf_norm(df: int, n: int) -> float:
@@ -42,11 +70,7 @@ def general_rarity(term: str) -> float:
     记忆只有几百条，光看记忆里的词频，"那种""的话"也显得很少见。"""
     if term in _GENERAL:
         return _GENERAL[term]
-    try:
-        from .weigh import _get_jieba
-    except ImportError:  # 离线单独导入时
-        from weigh import _get_jieba  # type: ignore
-    jb = _get_jieba()
+    jb = weigh._get_jieba()
     if not jb:
         return 1.0
     dt_ = jb.dt
@@ -69,8 +93,6 @@ def cue_score(msg_kw: set[str], mem_kw: set[str], df: dict, n: int, common: set[
     score = 1 - math.exp(-sum(ws.values()))
     if max(ws.values()) < strong_at:
         score *= 0.5  # 只对上了到处都有的词
-    elif len(hits) == 1 and len(hits[0]) < 3 and ws[hits[0]] < 0.5:
-        score *= 0.6  # 只对上一个不太特别的两个字的词，多半是巧合
     return round(score, 3), hits
 
 
@@ -99,10 +121,11 @@ def fragment(text: str, terms: list[str], max_sentences: int = 2, longer_than: i
     """长的聊天摘要：先冒出来的只是被勾到的那一两句（含对上的词的句子），不是整段。"""
     if len(text) <= longer_than:
         return text
+    keys = [t.casefold() for t in terms if t]
     parts = [s for s in re.split(r"(?<=[。！？；])", text) if s.strip()]
-    keep = [i for i, s in enumerate(parts) if any(t in s for t in terms)][:max_sentences]
+    keep = [i for i, s in enumerate(parts) if any(t in s.casefold() for t in keys)][:max_sentences]
     if not keep:
-        return text
+        return ""
     out = "".join(parts[i] for i in keep).strip()
     return ("……" if keep[0] > 0 else "") + out + ("……" if keep[-1] < len(parts) - 1 else "")
 

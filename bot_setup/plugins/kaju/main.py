@@ -35,10 +35,10 @@ from kaju_core.infra import default_service  # noqa: E402
 from kaju_core.mem import UnifiedMemoryStore  # noqa: E402
 from kaju_core.mem.attribution import source_for  # noqa: E402
 from kaju_core.mem.extractor import BatchExtractor  # noqa: E402
-from kaju_core.mem.facts import attribute, record_fact, record_keepsake  # noqa: E402
+from kaju_core.mem.facts import attribute, question_topic, record_fact, record_keepsake  # noqa: E402
 from kaju_core.mem.search import HybridRetriever, QueryContext, index_missing_vectors, normalize_platform, qualified_chat  # noqa: E402
 from kaju_core.memory.carry import is_followup  # noqa: E402
-from kaju_core.memory import review, weigh  # noqa: E402
+from kaju_core.memory import cue, review, weigh  # noqa: E402
 from kaju_core.voice.meme import MemeLibrary  # noqa: E402
 
 PLUGIN_NAME = "astrbot_plugin_kaju"
@@ -307,16 +307,18 @@ class KajuBridge(Star):
         if len(query) < 2 or query.startswith("/"):
             return
         ctx = self.container.query_context(event)
+        explicit = cue.requested(query)
         top_k = max(1, min(int(self.config.get("retrieve_top_k", 6) or 6), 10))
         try:
             if len(query) <= 40 and getattr(req, "contexts", None):
+                followup = is_followup(query)
                 topic = self.container.retriever.previous_topic(
                     ctx, str(event.get_sender_id()), float(getattr(event, "created_at", 0) or time.time()),
-                    event.get_extra("kaju_raw_id") or 0,
+                    event.get_extra("kaju_raw_id") or 0, followup=followup,
                 )
-                if topic and topic not in query.casefold():
+                if topic and topic.casefold() not in query.casefold():
                     event.set_extra("kaju_previous_topic", topic)
-                    if is_followup(query):
+                    if followup:
                         query = f"{topic} {query}"
             res = await self.container.retriever.search_memories(query, ctx, top_k=top_k, turn=event)
         except Exception as exc:  # noqa: BLE001
@@ -327,6 +329,8 @@ class KajuBridge(Star):
         hits = [h for h in res.get("hits") or []
                 if not (h["id"].startswith("ks:") and h["id"][3:] in shown)
                 and not (h.get("kind") == "keepsake" and (h["chat_id"], h["owner_qq"], h["content"]) in supplied)]
+        if hits and not explicit:
+            hits = self._automatic_hits(query, hits)
         if not hits:
             return
         lines = self._remember_hits(event, query, hits, res.get("degraded_rerank"))
@@ -343,6 +347,25 @@ class KajuBridge(Star):
             req.extra_user_content_parts = [TextPart(text=block).mark_as_temp()]
         else:
             parts_list.append(TextPart(text=block).mark_as_temp())
+
+    @staticmethod
+    def _automatic_hits(query, hits):
+        """只限制自动带入的材料。主动查找、人物属性问题和完整原句仍可命中。"""
+        words = cue.anchors(query)
+        field = question_topic(query)[0]
+        now = time.time()
+        selected = []
+        for hit in hits:
+            fact = hit["kind"] in ("person_fact", "keepsake")
+            age = now - (hit.get("event_ts") or hit.get("created_at") or now)
+            score = hit.get("rerank_score")
+            # 普通摘要过一个半衰期后需明确话题交集。近期高置信的同义表述仍可只靠语义通过。
+            if score is not None and (fact or (score >= 0.75 and age <= weigh.DEFAULT_HALF_LIFE[1] * 86400)):
+                selected.append(hit)
+                continue
+            if (fact and field and field == hit.get("field")) or cue.supports(query, words, hit["content"]):
+                selected.append(hit)
+        return selected
 
     def _remember_hits(self, event, query, hits, degraded=False, max_chars=240):
         lines = self._format_memory_lines(hits, max_chars=max_chars)

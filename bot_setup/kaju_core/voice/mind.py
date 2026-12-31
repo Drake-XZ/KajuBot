@@ -1440,7 +1440,7 @@ class StyleMind:
             late = 0.0
         return arrived, late
 
-    async def _brain_guidance(self, event, resp, draft, kind, ctx, queued_ctx):
+    async def _brain_guidance(self, event, resp, draft, kind, ctx, queued_ctx, recent):
         plan = brain.parse(draft)
         if plan is not None and kind != "群聊" and not plan.get("局面"):
             plan = None  # 私聊一律回：只写了“不回”不算
@@ -1467,6 +1467,8 @@ class StyleMind:
         if self._optional_reply_expired(event):
             self._hush(event, resp)
             return
+        if plan and plan.get("回不回") != "不回" and not event.get_extra("_ft_calls"):
+            plan = continuation.focus_memory(plan, event.message_str or "", recent)
         if plan is not None and kind == "群聊" and plan.get("回不回") != "不回":  # 没人叫她的轮次：发之前单独把一下关
             plan = await self._action_judge(event, plan, [*ctx, *queued_ctx])
             if plan.get("回不回") == "回" and (updates := event.get_extra("_ks_chime_updates")):
@@ -1493,7 +1495,7 @@ class StyleMind:
         event.set_extra("kaju_style_rewritten", {"draft": draft, "new": ""})  # 历史里别留下它写的东西
         self._hush(event, resp)
 
-    async def _prepare_rewrite(self, event, resp, state) -> _RewriteTurn | None:
+    async def _prepare_rewrite(self, event, resp, state, recent) -> _RewriteTurn | None:
         if getattr(resp, "tools_call_name", None) or event.get_extra("_ks_rw_done") or getattr(resp, "role", "") == "err":
             return  # 报错不是指导（主模型全挂时由 hush_model_error 处理）
         strict = self.writer_only() and self._rewrite_on(event)
@@ -1514,7 +1516,7 @@ class StyleMind:
         draft, tags = (raw, []) if brain_turn and cfg.get("emoji") == "replyer" else rewrite.split_tags(raw)
         plan = None
         if brain_turn:  # 主模型这一轮当的是大脑：回来的应该是 JSON 指导（brain.py）
-            result = await self._brain_guidance(event, resp, draft, kind, ctx, queued_ctx)
+            result = await self._brain_guidance(event, resp, draft, kind, ctx, queued_ctx, recent)
             if result is None:  # 已过期，不能再调用忙碌回复
                 return None
             plan, ctx = result
@@ -1740,7 +1742,7 @@ class StyleMind:
         大脑没给出能用的指导 → 同一份材料再问它一遍（_rethink）；还不行，私聊说一句在忙、群里不说（11-21 兄长定）。
         只发回复器写的话（writer_only，默认，2026-11-13）：主模型回的东西本身从不发出去；核对几遍都没过按 guard_fail 处理。
         writer_only 关了，没指导时才照发主模型的原话。"""
-        turn = await self._prepare_rewrite(event, resp, state)
+        turn = await self._prepare_rewrite(event, resp, state, recent)
         if turn is None:
             return
         ctx, plan, draft, kind, title = turn.ctx, turn.plan, turn.draft, turn.kind, turn.title
